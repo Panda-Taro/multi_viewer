@@ -87,6 +87,6 @@ desktop.ini
 # --- ローカル作業メモ（コミットしない） ----------------------------------------
 docs/Claude outputs/
 
-# --- 同梱フォントは除外しない（FR-CHK-32、ライセンスは assets/fonts/OFL.txt） ---
+# --- 同梱フォントは除外しない（FR-CHK-34、ライセンスは assets/fonts/OFL.txt） ---
 !assets/fonts/
 !assets/fonts/**

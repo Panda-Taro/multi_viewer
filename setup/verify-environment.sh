@@ -697,6 +697,7 @@ phase_c() {
         record SKIP C-02 "xdp-tools/libbpf" "MTLソースがないため未実施" "CON-HW-04"
         record SKIP C-03 "DPDK" "MTLソースがないため未実施" "付録B"
         record SKIP C-04 "MTLビルド" "MTLソースがないため未実施" "付録B, CON-SW-06"
+        record SKIP C-05 "MtlManager" "MTLソースがないため未実施" "付録E-1, 付録E-2"
         return
     fi
 
@@ -755,8 +756,20 @@ phase_c() {
     else
         record FAIL C-04 "MTLビルド" "ビルド失敗" "付録B, CON-SW-06, CON-HW-01"
     fi
-    if [ -x "${PREFIX}/bin/MtlManager" ]; then
-        kv "MtlManager（AF_XDP 実行時に必要）" "${PREFIX}/bin/MtlManager"
+
+    # MtlManager: AF_XDP バックエンドが要求する常駐プロセス（付録E-1 multiviewer-mtlmanager.service、付録E-2）
+    #   上流 manager/meson.build では実行ファイル名は "MtlManager"。libxdp/libbpf が見つかった場合のみ
+    #   XDP プログラム mtl.xdp.o を <prefix>/lib/bpf/ に生成する（見つからないと AF_XDP 非対応版になる）。
+    sub "C-05 MtlManager"
+    local mgr="${PREFIX}/bin/MtlManager" xdpobj="${PREFIX}/lib/bpf/mtl.xdp.o"
+    kv "MtlManager" "$([ -x "$mgr" ] && echo "$mgr" || echo '未生成')"
+    kv "XDPプログラム（mtl.xdp.o）" "$([ -f "$xdpobj" ] && echo "$xdpobj" || echo '未生成')"
+    if [ -x "$mgr" ] && [ -f "$xdpobj" ]; then
+        record PASS C-05 "MtlManager" "MtlManager と XDP プログラム（mtl.xdp.o）が生成された" "付録E-1, 付録E-2, CON-HW-04"
+    elif [ -x "$mgr" ]; then
+        record FAIL C-05 "MtlManager" "MtlManager は生成されたが mtl.xdp.o が無い（AF_XDP 非対応でビルドされた）" "付録E-1, 付録E-2, CON-HW-04"
+    else
+        record FAIL C-05 "MtlManager" "MtlManager が生成されていない" "付録E-1, 付録E-2, CON-HW-04"
     fi
 }
 

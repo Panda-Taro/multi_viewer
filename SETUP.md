@@ -111,7 +111,7 @@ sudo bash setup/verify-environment.sh --info-only
 |---|---|
 | A | 環境情報の収集（OS、CPU の P-core/E-core 構成、メモリ、NIC、PTP タイムスタンプ能力、AF_XDP、GPU/VAAPI、hugepages、インターネット到達性） |
 | B | 依存パッケージの導入 |
-| C | MTL のビルド（xdp-tools/libbpf → DPDK＋MTL パッチ → MTL） |
+| C | MTL のビルド（xdp-tools/libbpf → DPDK＋MTL パッチ → MTL）、MtlManager（AF_XDP 用の常駐プロセス）が生成されることの確認 |
 | D | FFmpeg（MTL 連携プラグイン付き）のビルド、VAAPI での H.264 試験エンコード（B フレームが無いことの確認） |
 | E | MediaMTX の取得、WHEP の応答と STUN/TURN 無効化設定の確認 |
 | F | linuxptp のビルド、`clientOnly` 設定の確認 |
