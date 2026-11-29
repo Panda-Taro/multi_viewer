@@ -1,0 +1,13 @@
+# 開発は Windows、実行は Ubuntu。シェルスクリプト等が CRLF になると実機で動かないため LF に固定する
+* text=auto eol=lf
+*.sh text eol=lf
+
+# 要件定義書は Google ドライブのマスターの複製。バイト単位で同一に保つため git に変換させない
+MultiViewer要件定義書.md -text
+
+# バイナリ
+*.otf binary
+*.ttf binary
+*.png binary
+*.jpg binary
+*.pdf binary
