@@ -43,8 +43,8 @@ SMPTE ST 2110 の非圧縮映像・音声を受信して、LAN 内の PC や iPa
 |---|---|
 | OS／ドライバ | Ubuntu Server 26.04 LTS 系 ＋ AF_XDP |
 | 時刻同期 | linuxptp（ptp4l / phc2sys、clientOnly） |
-| メディア処理（ST 2110 受信・ST 2022-7） | Media Transport Library（MTL） |
-| 映像・音声処理（合成・エンコード） | FFmpeg（MTL 連携プラグイン）＋ VAAPI による GPU オフロード |
+| メディア処理（ST 2110 受信・ST 2022-7） | Media Transport Library（MTL）。自前の受信プロセスから `st20p`／`st30p` を直接使用し、インターレースはフィールド単位で受信 |
+| 映像・音声処理（合成・エンコード） | FFmpeg（ライブラリとして使用）＋ VAAPI による GPU オフロード |
 | 配信 | MediaMTX（WHEP） |
 | 外部制御（NMOS・REST API）、WebGUI | 自前実装 |
 | 実行形態 | systemd ネイティブ（コンテナは使いません） |
