@@ -3,7 +3,7 @@
 | 項目 | 内容 |
 |---|---|
 | 文書名 | MultiViewer 要件定義書 |
-| 版数 | 4.7 |
+| 版数 | 4.8 |
 | 作成日 | 2026-11-23 |
 | 対象システム | ST2110 マルチビューア（PCベース・Receiver専用） |
 
@@ -11,6 +11,7 @@
 
 | 版数 | 日付 | 変更内容 |
 |---|---|---|
+| 4.8 | 2026-12-01 | 付録F-4の技術的記述を訂正。**libbpfのビルド失敗の原因はGCC 15のC23既定化ではなく、glibc 2.43の変更**（`_GNU_SOURCE`が`_ISOC23_SOURCE`を定義するため`-std`の指定では回避できない）であることが上流ソースの確認により判明したため、記述を差し替えた。**MTLがmesonの`werror`オプションを用いていない**（`buildtype`がdebug以外のとき`c_args`に`-Werror`を直接追加）ことも追記 |
 | 4.7 | 2026-12-01 | 環境検証（ステップ0）の結果を反映。**他の時刻同期デーモン（`systemd-timesyncd`／`chrony`）の停止・無効化を要件化**（`NFR-DEP-11`、`AC-DEP-11`、付録A-3の記述を一般化）。検証機では`chrony`が稼働していたため、両方を検出して処理することとした。**MediaMTXでSTUN/TURNを無効化する際に`webrtcIPsFromInterfaces`または`webrtcAdditionalHosts`の設定が必須であること**を明記（`IF-RTC-07`、付録B）。付録F-4（環境検証の結果）を新設し、Ubuntu 26.04のGCC 15に起因するlibbpf・MTLのビルド失敗を記録 |
 | 4.6 | 2026-12-01 | 実機SDPに関する補足を反映。**付録Fに「観測例であり対応範囲を定めるものではない」旨の注記を追加**し、特定のアドレス・ラベル・値・Sender台数への特化を明示的に禁止。**SDPの`ts-refclk`を受信可否の判断に用いないことを要件化**（`FR-VID-08`、`AC-VID-10`、`FR-CHK-16`に追記）。Senderごとにグランドマスターが異なるのは正常であることを付録F-3に明記。`ptime`の方言の扱いを具体化（`0.12`と`0.125`はいずれも125µsとして解釈、1msも対応。`IF-AUD-04`、`IF-AUD-05`、`AC-AUD-03`）。パケット化間隔はSDPの記載を一次情報とし、RTPタイムスタンプで突合する方針に整理 |
 | 4.5 | 2026-12-01 | **実機SenderのSDPを確認し、実態との差異を反映。付録F（実機Senderの諸元）を新設。** パッキングモードのGPM／BPM両対応を明記（`IF-VID-06`、`AC-VID-08`）。`exactframerate`と出力フレームレートの関係を外部インターフェース側にも明記（`IF-VID-07`）。**音声のパケット化間隔を「1msを基本」から「125µsおよび1ms対応、実機は125µs」に改訂**し、実際の間隔はRTPタイムスタンプの増分から判定することとした（`IF-AUD-04`、`IF-AUD-05`）。L24対応を明記（`IF-AUD-01`）。SDP表記のゆれ（`a=recvonly`、`ptime:0.12`）に耐える要件を追加（`FR-VID-07`、`AC-VID-09`）。これに伴い音声の一巡時間の記述を8.2秒に修正（`FR-CHK-27`注記、`FR-CHK-28`、`AC-CHK-22`） |
@@ -1381,11 +1382,11 @@ Hyper-V上の検証用VM（Ubuntu 26.04.1 LTS、カーネル7.0.0-44）で`verif
 |---|---|---|
 | カーネルのAF_XDP機能 | `CONFIG_BPF_SYSCALL` / `CONFIG_XDP_SOCKETS` / `CONFIG_BPF_JIT` がいずれも有効。**Ubuntu 26.04のカーネルはAF_XDPを利用できる** | `CON-HW-04`、`CON-DEV-02` |
 | DPDK | v26.07にMTL同梱パッチを適用したビルドが**成功**（`libdpdk 26.07.0_mtl_`、所要約17分） | 付録B |
-| **libbpf 1.5.0のビルド失敗** | GCC 15（Ubuntu 26.04標準）で`strstr`／`strchr`の戻り値のconst性に関する警告が`-Werror`により致命エラーとなる。**C23の既定化に伴う新しいツールチェーンと、それ以前に書かれたソースとの非互換**。ビルド時の言語標準の指定等で回避する必要がある | `CON-HW-04`、付録B |
-| **MTL v26.09のビルド失敗** | ①libbpfが無いためAF_XDPバックエンドが構成されない（上記の派生） ②`st40_pipeline_rx.c`（ST2110-40、本システムでは未使用）が`-Wformat-truncation`＋`-Werror`で失敗。いずれもGCC 15の厳格化による | 付録B、`CON-SW-06` |
+| **libbpf 1.5.0のビルド失敗** | **glibc 2.43の変更による。** `strchr`／`strstr`等が、引数がconstならconstを返すマクロに変わった（`string/string.h`）。このマクロは`__GLIBC_USE(ISOC23)`が真のときに有効になり、**`include/features.h`は`_GNU_SOURCE`の定義により`_ISOC23_SOURCE`も定義する。** `libbpf.c`は`_GNU_SOURCE`を定義しているため、**`-std`の指定にかかわらず有効になる。** `-Werror`と組み合わさって致命エラーとなる。回避には`-Wno-error=discarded-qualifiers`等の指定を要する | `CON-HW-04`、付録B |
+| **MTL v26.09のビルド失敗** | ①libbpfが無いためAF_XDPバックエンドが構成されない（上記の派生） ②`st40_pipeline_rx.c`（ST2110-40、本システムでは未使用）が`-Wformat-truncation`（`__builtin___snprintf_chk`）＋`-Werror`で失敗。**なおMTLはmesonの`werror`オプションを用いておらず、`buildtype`がdebug以外のとき各ターゲットの`c_args`に`-Werror`を直接追加している**（`lib/meson.build`ほか）。したがって`-Dwerror=false`は効かず、`CFLAGS`での`-Wno-error=`指定を要する | 付録B、`CON-SW-06` |
 | linuxptp | v4.4のビルドが**成功**し、**`clientOnly 1`が設定として受理されることを確認**（不正な設定項目は拒否されることを対照として確認済み）。`FR-PTP-05`【変更不可】が実装可能であることが裏付けられた。なおaptにも`linuxptp 4.4-0ubuntu1`がある | `FR-PTP-05`、`CON-SW-01`、`IF-PTP-05` |
 | **MediaMTXのICE設定** | `webrtcICEServers2: []`（STUN/TURN無効）だけでは起動しない。**`webrtcIPsFromInterfaces: true`または`webrtcAdditionalHosts`のいずれかが必要**（「at least one between 'webrtcIPsFromInterfaces' or 'webrtcAdditionalHosts' must be filled」）。ホスト候補を広告する先が無いためである | `IF-RTC-07`、`FR-STR-01` |
 | **時刻同期デーモン** | 検証機では`systemd-timesyncd`は未導入で、代わりに**`chrony`が稼働**していた（`timedatectl`のNTP同期=yes）。導入イメージによって異なるため、セットアップでは**両方を検出して停止・無効化する**こと | `NFR-DEP-11`、付録A-3 |
 | その他の観測 | `avahi-daemon`・`NetworkManager`は未導入、`systemd-networkd`が稼働、netplan設定は`00-installer-config.yaml`、Secure Bootは無効 | `FR-NMS-02`、`FR-GUI-25` |
 
-> **ツールチェーンに関する所見：** Ubuntu 26.04のGCC 15は、C23の既定化と`_FORTIFY_SOURCE`の強化により、それ以前のツールチェーンを前提に書かれたソースを`-Werror`付きでビルドすると失敗させる。付録A-4 留意点7で懸念していた事象が実際に現れた形である。**ただしDPDKという最大の依存がビルドできている点から、これらは深い非互換ではなくビルド設定で回避しうる性質のものと考えられる。** 回避できない場合はUbuntu 24.04 LTSへの変更を検討する（`CON-HW-01`の改訂を要する）。
+> **ツールチェーンに関する所見：** Ubuntu 26.04の環境（glibc 2.43、GCC 15）は、**C23由来のconst伝播マクロ**（glibc側）と`_FORTIFY_SOURCE`の強化により、それ以前の環境を前提に書かれたソースを`-Werror`付きでビルドすると失敗させる。**原因がコンパイラ側かライブラリ側かは切り分けを要する。** 本件の`libbpf`はglibc側の変更であり、`-std`の指定では回避できなかった。付録A-4 留意点7で懸念していた事象が実際に現れた形である。**ただしDPDKという最大の依存がビルドできている点から、これらは深い非互換ではなくビルド設定で回避しうる性質のものと考えられる。** 回避できない場合はUbuntu 24.04 LTSへの変更を検討する（`CON-HW-01`の改訂を要する）。

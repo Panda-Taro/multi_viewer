@@ -11,10 +11,17 @@
 #   判定は次の 2 系統に分けて出す（1 回の実行で両方が出る）。
 #     ソフトウェア判定 … このOSでスタックがビルド・動作するか
 #                        （OS、カーネル機能、インターネット到達、時刻同期デーモンの検出、
-#                          依存導入、各ビルド、ハードウェアに依存しない動作確認）
+#                          依存導入、各ビルド、自前のプロセスから libmtl・FFmpeg ライブラリを
+#                          リンクできるか、ハードウェアに依存しない動作確認）
 #     ハードウェア判定 … この機械が要件を満たすか
 #                        （CPU、メモリ、ディスク、NIC、PTPタイムスタンプ、GPU/VAAPI、hugepages）
 #   検証用 VM ではハードウェア判定は FAIL になるが、ソフトウェア判定はそれと独立に読み取れる。
+#
+#   ステップ1に進む条件（2段階。ステップ0 追補3）
+#     ソフトウェア判定が PASS（検証用 VM で可） → ステップ1の実装に着手してよい
+#     対象機でハードウェア判定が PASS           → ステップ1の実機での検証に進んでよい
+#   実装は Windows 上で行いハードウェアを必要としないが、実装が正しいかは
+#   対象機での検証が済むまで確定しない。
 #
 #   本スクリプトは本番セットアップ（setup.sh、ステップ7）とは別物である。
 #
@@ -62,8 +69,11 @@ set -o pipefail
 
 # Media Transport Library（MTL）
 #   v26.09: 2026-09-30 リリース（GitHub Release、prerelease ではない）。確認時点の最新安定版。
-#   選定理由: 最新安定版であり、DPDK 26.07 対応・FFmpeg プラグインの
-#   冗長（ST2022-7）オプション（r_port / r_rx_ip。v26.01 で追加）を含む。
+#   選定理由: 最新安定版であり、DPDK 26.07 に対応する。
+#   付録B（v4.3）により、自前の受信プロセスから st20p / st30p を直接使う
+#   （interlaced=true でフィールド単位に受信。ST2022-7 は num_port=2 で指定）。
+#   当初は FFmpeg プラグインの冗長オプション（r_port / r_rx_ip）も選定理由に挙げていたが、
+#   プラグインは本線で使わなくなったため理由から外した。
 MTL_REPO="https://github.com/OpenVisualCloud/Media-Transport-Library.git"
 MTL_TAG="v26.09"
 MTL_COMMIT="9762c314ed24bd628d3f808b95a94c3aa8525723"
@@ -87,18 +97,23 @@ LIBBPF_TAG="v1.5.0"
 LIBBPF_COMMIT="09b9e83102eb8ab9e540d36b4559c55f3bcdb95d"
 
 # FFmpeg
-#   付録B（v4.3）: FFmpeg はライブラリとして使用し、MTL 連携プラグインは本線では使わない。
-#   本スクリプトでは、プラグインがビルドできることも参考として引き続き確認する（D-02）。
-#   MTL のビルドに失敗した場合は、プラグインなしでビルドして D-02 以外を確認する。
-#   n7.0.3: 2025-08-05。MTL v26.09 のプラグインは FFmpeg 7.0 系を対象とする
-#   （versions.env の FFMPEG_VERSION=7.0、ecosystem/ffmpeg_plugin/7.0/）。
-#   選定理由: 7.0 系の最新の正式リリースタグ。上流の build.sh は release/7.0 ブランチの
-#   先端を取得するが、ブランチ先端は固定できないため（NFR-DEP-09）正式タグを採る。
-#   MTL のパッチがこのタグに適用できることは開発環境で確認済み（git apply --check）。
+#   付録B（v4.3）: FFmpeg はライブラリ（libavcodec / libavutil / libavformat）として
+#   自前の合成プロセスから使う。MTL 連携プラグインは本線で使わないため、
+#   プラグインなしでビルドする（ステップ0 追補3。旧 D-02「プラグインの確認」は廃止）。
+#   n7.0.3: 2025-08-05。7.0 系の最新の正式リリースタグ。
+#   当初の選定理由は、MTL v26.09 のプラグインが FFmpeg 7.0 系を対象とすること
+#   （versions.env の FFMPEG_VERSION=7.0）だった。プラグインを使わなくなった後も
+#   固定版は変えない（版の変更は CON-SW-06 の境界に当たる）。
+#   上流の build.sh は release/7.0 ブランチの先端を取得するが、ブランチ先端は固定できない
+#   ため（NFR-DEP-09）正式タグを採る。
 FFMPEG_REPO="https://github.com/FFmpeg/FFmpeg.git"
 FFMPEG_TAG="n7.0.3"
 FFMPEG_COMMIT="eaddd1d7140bab19e5a4403d3c0f61fe5f59cb75"
-FFMPEG_PLUGIN_VER="7.0"
+#   n7.0.3 の各ライブラリの版（libavcodec/version.h・version_major.h 等）。D-06 で、
+#   pkg-config が参照する FFmpeg が本スクリプトでビルドしたものであることの確認に使う。
+FFMPEG_LIBAVCODEC_VER="61.3.100"
+FFMPEG_LIBAVFORMAT_VER="61.1.100"
+FFMPEG_LIBAVUTIL_VER="59.8.100"
 
 # MediaMTX（配信層。WHEP）
 #   v1.21.4: 2026-11-15 リリース。確認時点の最新安定版。
@@ -167,7 +182,7 @@ MTL_EXTRA_CFLAGS="-Wno-error=format-truncation"
 EST_APT_MB=1500          # フェーズB の依存パッケージ（/usr 側。/opt と同じファイルシステムなら合算する）
 EST_XDP_PEAK_MB=300;     EST_XDP_KEEP_MB=50
 EST_DPDK_PEAK_MB=4000;   EST_DPDK_KEEP_MB=1200
-EST_MTL_PEAK_MB=1000;    EST_MTL_KEEP_MB=300     # FFmpeg のビルドまでプラグインのソースを残す
+EST_MTL_PEAK_MB=1000;    EST_MTL_KEEP_MB=150     # 成功時は C-07 の後に MTL のソースごと削除する
 EST_FFMPEG_PEAK_MB=3000; EST_FFMPEG_KEEP_MB=500
 EST_MTX_PEAK_MB=200;     EST_MTX_KEEP_MB=120
 EST_PTP_PEAK_MB=100;     EST_PTP_KEEP_MB=20
@@ -874,7 +889,6 @@ phase_b() {
 # =============================================================================
 # フェーズC：MTL のビルド（xdp-tools/libbpf → DPDK＋MTLパッチ → MTL）
 # =============================================================================
-MTL_OK=0
 
 # 注意: 以下のビルド関数は `if run_step ...` の文脈で呼ばれるため、bash の仕様上
 #       関数内で set -e を使っても効かない。各行で明示的に失敗を返す。
@@ -947,12 +961,204 @@ mtl_collect_diag() {
     return 0
 }
 
+# -----------------------------------------------------------------------------
+# 開発ライブラリのリンク確認（C-06・C-07・D-06・D-07。ステップ0 追補3）
+#   本システムは libmtl と FFmpeg のライブラリを自前のプロセスから直接使う（付録B v4.3）。
+#   確認すべきは「CLI が動くこと」ではなく「自前のプロセスからリンクできること」である。
+#   そこで、ステップ1・2で最初に必要になる API を呼ぶ最小の C ソースを用意し、
+#   pkg-config の指定どおりにコンパイル・リンクできることを確かめる。
+#   生成した実行ファイルは実行しない（GPU・NIC の無い VM でも判定できる）。
+#   ソース中の設定値（1080i59.94、ST2022-7 の 2 ポート、L24・8ch・125µs 等）は、API と
+#   構造体メンバの存在をコンパイラに確かめさせるための仮の値であり、ステップ1の設計ではない。
+# -----------------------------------------------------------------------------
+LINKCHECK_DIR="${WORK_TMP}/linkcheck"
+
+# libmtl を使う最小ソース（C-07）。ヘッダ名は pkg-config mtl の Cflags
+# （-I<includedir> -I<includedir>/mtl）で解決させ、Cflags の正しさも併せて確かめる。
+write_mtl_linkcheck_src() {
+    cat >"$1" <<'EOF'
+/* MultiViewer verify-environment.sh C-07: libmtl のリンク確認用（実行しない） */
+#include <stdbool.h>
+#include <stdio.h>
+#include <string.h>
+
+#include <mtl_api.h>
+#include <st_pipeline_api.h>
+#include <st30_pipeline_api.h>
+
+int main(int argc, char** argv) {
+  /* 誤って実行されても何もしない */
+  if (argc != 2 || strcmp(argv[1], "--really-run") != 0) {
+    puts("link check only");
+    return 0;
+  }
+
+  /* MTL の初期化: A系・B系の 2 ポート、AF_XDP（CON-HW-04） */
+  struct mtl_init_params p;
+  memset(&p, 0, sizeof(p));
+  p.num_ports = 2;
+  p.pmd[MTL_PORT_P] = MTL_PMD_NATIVE_AF_XDP;
+  p.pmd[MTL_PORT_R] = MTL_PMD_NATIVE_AF_XDP;
+  snprintf(p.port[MTL_PORT_P], sizeof(p.port[MTL_PORT_P]), "%s", "native_af_xdp:a0");
+  snprintf(p.port[MTL_PORT_R], sizeof(p.port[MTL_PORT_R]), "%s", "native_af_xdp:b0");
+  mtl_handle mt = mtl_init(&p);
+  if (!mt) return 1;
+  if (mtl_start(mt) < 0) return 1;
+
+  /* 映像: ST 2110-20 を st20p で受信。1080i59.94 をフィールド単位で（付録B v4.3）、
+     ST2022-7 は num_port=2（FR-VID-02） */
+  struct st20p_rx_ops v;
+  memset(&v, 0, sizeof(v));
+  v.name = "linkcheck-video";
+  v.port.num_port = 2;
+  v.port.udp_port[MTL_SESSION_PORT_P] = 20000;
+  v.port.udp_port[MTL_SESSION_PORT_R] = 20000;
+  v.port.payload_type = 96;
+  v.width = 1920;
+  v.height = 1080;
+  v.fps = ST_FPS_P59_94;
+  v.interlaced = true;
+  v.transport_fmt = ST20_FMT_YUV_422_10BIT;
+  v.output_fmt = ST_FRAME_FMT_YUV422RFC4175PG2BE10;
+  v.device = ST_PLUGIN_DEVICE_AUTO;
+  v.framebuff_cnt = 3;
+  st20p_rx_handle vrx = st20p_rx_create(mt, &v);
+  if (vrx) {
+    struct st_frame* f = st20p_rx_get_frame(vrx);
+    if (f) {
+      /* フィールドの高さ・第2フィールドかどうか・RTP タイムスタンプ（FR-CMP-07, FR-CMP-08） */
+      printf("height=%u second_field=%d rtp_timestamp=%u\n", f->height, (int)f->second_field,
+             f->rtp_timestamp);
+      st20p_rx_put_frame(vrx, f);
+    }
+    st20p_rx_free(vrx);
+  }
+
+  /* 音声: ST 2110-30 を st30p で受信。L24・8ch・48kHz・125µs（IF-AUD-01, IF-AUD-04）、
+     ST2022-7 は num_port=2（FR-AUD-02） */
+  struct st30p_rx_ops a;
+  memset(&a, 0, sizeof(a));
+  a.name = "linkcheck-audio";
+  a.port.num_port = 2;
+  a.port.udp_port[MTL_SESSION_PORT_P] = 30000;
+  a.port.udp_port[MTL_SESSION_PORT_R] = 30000;
+  a.port.payload_type = 97;
+  a.fmt = ST30_FMT_PCM24;
+  a.channel = 8;
+  a.sampling = ST30_SAMPLING_48K;
+  a.ptime = ST30_PTIME_125US;
+  a.framebuff_cnt = 3;
+  int pkt = st30_get_packet_size(a.fmt, a.ptime, a.sampling, a.channel);
+  a.framebuff_size = (uint32_t)(pkt > 0 ? pkt * 8 : 0);
+  st30p_rx_handle arx = st30p_rx_create(mt, &a);
+  if (arx) {
+    struct st30_frame* af = st30p_rx_get_frame(arx);
+    if (af) {
+      printf("audio data_size=%zu rtp_timestamp=%u\n", af->data_size, af->rtp_timestamp);
+      st30p_rx_put_frame(arx, af);
+    }
+    st30p_rx_free(arx);
+  }
+
+  mtl_stop(mt);
+  mtl_uninit(mt);
+  return 0;
+}
+EOF
+}
+
+# FFmpeg のライブラリを使う最小ソース（D-07）。付録B の「映像・音声処理層」に挙げた
+# libavcodec（h264_vaapi、Opus）、libavutil（VAAPI ハードウェアコンテキスト）、
+# libavformat（配信出力）の API を呼ぶ。
+write_av_linkcheck_src() {
+    cat >"$1" <<'EOF'
+/* MultiViewer verify-environment.sh D-07: FFmpeg ライブラリのリンク確認用（実行しない） */
+#include <stdio.h>
+#include <string.h>
+
+#include <libavcodec/avcodec.h>
+#include <libavformat/avformat.h>
+#include <libavutil/avutil.h>
+#include <libavutil/hwcontext.h>
+#include <libavutil/hwcontext_vaapi.h>
+
+int main(int argc, char** argv) {
+  /* 誤って実行されても何もしない */
+  if (argc != 2 || strcmp(argv[1], "--really-run") != 0) {
+    puts("link check only");
+    return 0;
+  }
+
+  printf("libavcodec %u / libavformat %u / libavutil %u\n", avcodec_version(),
+         avformat_version(), avutil_version());
+
+  /* libavcodec: H.264（VAAPI、Bフレームなし。IF-RTC-03）と Opus（IF-RTC-04） */
+  const AVCodec* h264 = avcodec_find_encoder_by_name("h264_vaapi");
+  const AVCodec* opus = avcodec_find_encoder_by_name("libopus");
+  if (h264) {
+    AVCodecContext* c = avcodec_alloc_context3(h264);
+    if (c) {
+      c->max_b_frames = 0;
+      avcodec_free_context(&c);
+    }
+  }
+
+  /* libavutil: VAAPI ハードウェアコンテキスト（CON-HW-08） */
+  enum AVHWDeviceType t = av_hwdevice_find_type_by_name("vaapi");
+  AVBufferRef* dev = NULL;
+  if (t != AV_HWDEVICE_TYPE_NONE &&
+      av_hwdevice_ctx_create(&dev, t, "/dev/dri/renderD128", NULL, 0) == 0) {
+    AVHWDeviceContext* hw = (AVHWDeviceContext*)dev->data;
+    AVVAAPIDeviceContext* va = hw->hwctx;
+    printf("vaapi display=%p\n", (void*)va->display);
+    av_buffer_unref(&dev);
+  }
+
+  /* libavformat: 出力コンテキスト（配信出力） */
+  avformat_network_init();
+  AVFormatContext* fc = NULL;
+  if (avformat_alloc_output_context2(&fc, NULL, "rtsp", "rtsp://127.0.0.1:8554/linkcheck") >= 0) {
+    avformat_free_context(fc);
+  }
+  avformat_network_deinit();
+
+  printf("%s / %s\n", h264 ? h264->name : "-", opus ? opus->name : "-");
+  return 0;
+}
+EOF
+}
+
+# link_check <ソース> <出力> <pkg-config のモジュール...>
+#   pkg-config の指定でコンパイル・リンクだけを行う（生成物は実行しない）。run_step から呼ぶ。
+#   コンパイラの警告は致命エラーにしない（警告の件数は呼び出し側で表示する）。
+link_check() {
+    local src=$1 out=$2 flags; shift 2
+    echo "gcc: $(gcc --version 2>/dev/null | head -n1)"
+    flags=$(pkg-config --cflags --libs "$@") || { echo "ERROR: pkg-config --cflags --libs $* が失敗"; return 1; }
+    echo "pkg-config --cflags --libs $*: ${flags}"
+    echo "+ gcc -Wall -Wextra -o ${out} ${src} ${flags} ${RPATH_FLAGS}"
+    # shellcheck disable=SC2086  # pkg-config の出力と RPATH_FLAGS は空白で区切って渡す
+    gcc -Wall -Wextra -o "$out" "$src" $flags $RPATH_FLAGS || return 1
+    echo "=== 生成物の動的リンク情報（readelf -d。実行はしない）==="
+    readelf -d "$out" 2>/dev/null | grep -E 'NEEDED|RPATH|RUNPATH'
+    return 0
+}
+
+# 直前の link_check のログから、コンパイラ警告の件数と、リンクされたライブラリを表示する
+show_link_result() {
+    local lf=$1 pat=$2
+    kv "コンパイラ警告" "$(grep -c ': warning:' "$lf" 2>/dev/null) 件"
+    kv "リンクされたライブラリ" "$(grep 'NEEDED' "$lf" 2>/dev/null | grep -o -E '\[[^]]+\]' | tr -d '[]' | grep -E "$pat" | tr '\n' ' ')"
+}
+
 phase_c() {
     phase_header "フェーズC：MTL（Media Transport Library）のビルド" \
         "上流の公式手順（doc/build.md、doc/xdp.md）に従い、次の順でビルドします。" \
         "  1) xdp-tools ${XDPTOOLS_TAG} / libbpf ${LIBBPF_TAG}（AF_XDP 用）" \
         "  2) DPDK ${DPDK_TAG} に MTL 同梱パッチを適用してビルド" \
         "  3) MTL ${MTL_TAG}（${MTL_COMMIT:0:12}）" \
+        "続けて、自前の受信プロセスから libmtl を使えるかを確認します（C-06 開発構成、" \
+        "C-07 st20p/st30p を呼ぶ最小ソースのコンパイル・リンク。実行はしません）。" \
         "Ubuntu 26.04（GCC 15 / glibc 2.43）向けに、ビルドフラグの調整だけの回避策を適用します" \
         "（スクリプト冒頭「ビルド上の回避策」、CON-SW-07）。" \
         "成果物は ${PREFIX} にのみ置きます。所要時間の目安: 15〜40分。"
@@ -973,6 +1179,8 @@ phase_c() {
         record SKIP C-03 "DPDK" "MTLソースがないため未実施" "付録B"
         record SKIP C-04 "MTLビルド" "MTLソースがないため未実施" "付録B, CON-SW-06"
         record SKIP C-05 "MtlManager" "MTLソースがないため未実施" "付録E-1, 付録E-2"
+        record SKIP C-06 "MTL開発構成" "MTLソースがないため未実施" "付録B"
+        record SKIP C-07 "libmtlリンク確認" "MTLソースがないため未実施" "付録B"
         return
     fi
 
@@ -1030,6 +1238,8 @@ phase_c() {
     if [ "$mtl_rc" -eq 2 ]; then
         record SKIP C-04 "MTLビルド" "$mtl_disk_note" "付録B, CON-SW-06"
         record SKIP C-05 "MtlManager" "MTL のビルドを実施していないため未実施" "付録E-1, 付録E-2"
+        record SKIP C-06 "MTL開発構成" "MTL のビルドを実施していないため未実施" "付録B"
+        record SKIP C-07 "libmtlリンク確認" "MTL のビルドを実施していないため未実施" "付録B"
         return
     fi
     cats=""
@@ -1056,10 +1266,8 @@ phase_c() {
     # 失敗理由に付記する補足（-Werror で止まった警告、容量不足の可能性）
     local why="${cats:+。-Werror で止まった警告: ${cats}}${mtl_disk_note:+。${mtl_disk_note}}"
     if [ "$mtl_rc" -eq 0 ] && [ -n "$mv" ] && [ "$af" = yes ]; then
-        MTL_OK=1
         record PASS C-04 "MTLビルド" "MTL ${mv}、AF_XDP バックエンド有効（回避策(2)を適用）" "付録B, CON-SW-06, CON-HW-04, CON-SW-07"
     elif [ -n "$mv" ] && [ "$af" = yes ]; then
-        MTL_OK=1
         record WARN C-04 "MTLビルド" "ライブラリは導入済み（AF_XDP有効）だが付属物（app/manager/RxTxApp 等）のビルドで失敗${why}" "付録B, CON-SW-06"
     elif [ -n "$mv" ]; then
         record FAIL C-04 "MTLビルド" "ライブラリは導入されたが AF_XDP バックエンドが無効（libxdp/libbpf 未検出。C-02 を参照）${why}" "CON-HW-04, CON-DEV-02, 付録B"
@@ -1082,37 +1290,70 @@ phase_c() {
         record FAIL C-05 "MtlManager" "MtlManager が生成されていない" "付録E-1, 付録E-2, CON-HW-04"
     fi
 
-    # 成功時のみ中間生成物を削除する（失敗時は調査のため残す）。
-    # FFmpeg 連携プラグインのソース（ecosystem/）はフェーズD で使うため残す。
+    # C-06 / C-07: 自前の受信プロセスから libmtl を使えるか（付録B v4.3、ステップ0 追補3）
+    #   C-04 がライブラリを導入できなかった場合（pkg-config mtl が無い）は実施しない。
+    sub "C-06 MTL の開発構成（pkg-config・ヘッダ）"
+    if [ -z "$mv" ]; then
+        record SKIP C-06 "MTL開発構成" "MTL のライブラリが導入されていないため未実施（C-04 を参照）" "付録B"
+        record SKIP C-07 "libmtlリンク確認" "MTL のライブラリが導入されていないため未実施（C-04 を参照）" "付録B"
+    else
+        local mflags mrc minc mlib h hmiss=()
+        mflags=$(pkg-config --cflags --libs mtl 2>&1); mrc=$?
+        minc=$(pkg-config --variable=includedir mtl 2>/dev/null)
+        mlib=$(pkg-config --variable=libdir mtl 2>/dev/null)
+        kv "pkg-config --cflags --libs mtl" "$mflags"
+        kv "includedir" "${minc:-?}"
+        kv "libdir" "${mlib:-?}"
+        for h in mtl_api.h st_api.h st20_api.h st30_api.h st_pipeline_api.h st30_pipeline_api.h mtl_build_config.h; do
+            [ -f "${minc}/mtl/${h}" ] || hmiss+=("$h")
+        done
+        if [ "$mrc" -ne 0 ]; then
+            record FAIL C-06 "MTL開発構成" "pkg-config --cflags --libs mtl が失敗（${mflags:0:120}）" "付録B, CON-SW-06"
+        elif [ ${#hmiss[@]} -gt 0 ]; then
+            record FAIL C-06 "MTL開発構成" "ヘッダが ${minc}/mtl に配置されていない: ${hmiss[*]}" "付録B, CON-SW-06"
+        elif [ "${mlib#"${PREFIX}"/}" = "$mlib" ]; then
+            record FAIL C-06 "MTL開発構成" "pkg-config が本スクリプトでビルドしたもの以外の MTL を参照している（libdir=${mlib}）" "付録B, CON-SW-07"
+        else
+            record PASS C-06 "MTL開発構成" "pkg-config --cflags --libs mtl が成功し、ヘッダ（st_pipeline_api.h、st20_api.h、st30_pipeline_api.h 等）が配置されている" "付録B, CON-SW-06"
+        fi
+
+        sub "C-07 libmtl のリンク確認（最小の C ソースをコンパイル・リンク。実行しない）"
+        if [ "$mrc" -ne 0 ]; then
+            record SKIP C-07 "libmtlリンク確認" "pkg-config mtl が使えないため未実施（C-06 を参照）" "付録B"
+        else
+            mkdir -p "$LINKCHECK_DIR"
+            write_mtl_linkcheck_src "${LINKCHECK_DIR}/mtl_linkcheck.c"
+            if run_step mtl-linkcheck link_check "${LINKCHECK_DIR}/mtl_linkcheck.c" "${LINKCHECK_DIR}/mtl_linkcheck" mtl; then
+                show_link_result "${BUILD_LOG_DIR}/mtl-linkcheck.log" 'mtl|rte_|xdp|bpf'
+                record PASS C-07 "libmtlリンク確認" "mtl_init、st20p_rx_create（interlaced、2ポート）／get_frame（height・second_field・rtp_timestamp）、st30p_rx_create 等を呼ぶ最小ソースをコンパイル・リンクできた" "付録B, FR-VID-02, FR-AUD-02, FR-CMP-07, FR-CMP-08"
+            else
+                record FAIL C-07 "libmtlリンク確認" "最小ソースのコンパイルまたはリンクに失敗（${BUILD_LOG_DIR}/mtl-linkcheck.log を参照）" "付録B, CON-SW-06"
+            fi
+        fi
+    fi
+
+    # 成功時のみ MTL のソースとビルドディレクトリを削除する（失敗時は調査のため残す）。
+    # 以降のフェーズは ${PREFIX} に導入された MTL だけを使う（FFmpeg はプラグインなしでビルドする）。
     if [ "$mtl_rc" -eq 0 ]; then
-        reclaim "MTL のビルドディレクトリと .git（導入物は ${PREFIX} に残る）" \
-            "${SRC_DIR}/mtl/build" "${SRC_DIR}/mtl/tests/tools/RxTxApp/build" "${SRC_DIR}/mtl/.git"
+        reclaim "MTL のソースとビルドディレクトリ（導入物は ${PREFIX} に残る）" "${SRC_DIR}/mtl"
     fi
 }
 
 # =============================================================================
 # フェーズD：FFmpeg のビルドと VAAPI の確認
 # =============================================================================
-FFMPEG_OK=0
-FFMPEG_WITH_MTL=0      # 1: MTL 連携プラグイン付きでビルドする（MTL が導入できた場合）
 
 build_ffmpeg() {
     clone_pinned "$FFMPEG_REPO" "$FFMPEG_TAG" "$FFMPEG_COMMIT" "${SRC_DIR}/ffmpeg" || return 1
     cd "${SRC_DIR}/ffmpeg" || return 1
-    # 上流の configure 例から、本システムで使わない openh264 を外し、
-    # VAAPI（CON-HW-08）・DRM・Opus（IF-RTC-04）を有効化する
+    # 共有ライブラリ（libavcodec / libavutil / libavformat 等）と pkg-config 用の .pc を導入する。
+    # VAAPI（CON-HW-08）・DRM・Opus（IF-RTC-04）を有効化する。
+    # MTL 連携プラグインは使わない（付録B v4.3）ため、パッチの適用も --enable-mtl も行わない。
     local cfg=(--prefix="$PREFIX"
                --enable-shared --disable-static --enable-pic
                --enable-vaapi --enable-libdrm
                --enable-libopus
                --extra-ldflags="${RPATH_FLAGS}")
-    if [ "$FFMPEG_WITH_MTL" -eq 1 ]; then
-        # 上流手順（ecosystem/ffmpeg_plugin/README.md 1.2）: パッチ適用 → mtl_*.c/h を libavdevice へ複製
-        git "${GIT_ID[@]}" am "${SRC_DIR}/mtl/ecosystem/ffmpeg_plugin/${FFMPEG_PLUGIN_VER}/"*.patch || return 1
-        cp -f "${SRC_DIR}/mtl/ecosystem/ffmpeg_plugin/"mtl_*.c libavdevice/ || return 1
-        cp -f "${SRC_DIR}/mtl/ecosystem/ffmpeg_plugin/"mtl_*.h libavdevice/ || return 1
-        cfg+=(--enable-mtl)
-    fi
     echo "configure ${cfg[*]}"
     ./configure "${cfg[@]}" || { tail -n 30 ffbuild/config.log; return 1; }
     make -j"$NPROC" || return 1
@@ -1135,69 +1376,42 @@ record_d_hw_untested() {
 phase_d() {
     phase_header "フェーズD：FFmpeg のビルドと VAAPI の確認" \
         "FFmpeg ${FFMPEG_TAG} をビルドし、次を確認します。" \
-        "  ソフトウェア判定: D-01 ビルド / D-02 MTL 連携プラグイン（参考）/" \
-        "                    D-03 VAAPI 対応でビルドされたか（GPU は不要）/ D-05 Opus" \
+        "  ソフトウェア判定: D-01 ビルド / D-03 VAAPI 対応でビルドされたか（GPU は不要）/" \
+        "                    D-05 Opus / D-06 開発構成（pkg-config）/" \
+        "                    D-07 libavcodec・libavutil・libavformat を呼ぶ最小ソースの" \
+        "                         コンパイル・リンク（実行はしない）" \
         "  ハードウェア判定: D-03b VAAPI デバイスが使えるか /" \
         "                    D-04 h264_vaapi で実エンコードし Bフレームが含まれないこと（-bf 0）" \
-        "付録B（v4.3）により FFmpeg はライブラリとして使い、MTL 連携プラグインは本線では使いません。" \
-        "MTL が導入できなかった場合は、プラグインなしでビルドして D-02 以外を確認します。" \
+        "付録B（v4.3）により FFmpeg はライブラリとして使います。MTL 連携プラグインは使わないため、" \
+        "プラグインなしでビルドします（MTL の成否とは独立）。" \
         "所要時間の目安: 5〜15分。"
     setup_build_env
-    FFMPEG_WITH_MTL=$MTL_OK
     local rc nowhy
 
-    sub "D-01 ビルド（$([ "$FFMPEG_WITH_MTL" -eq 1 ] && echo "MTL 連携プラグイン（${FFMPEG_PLUGIN_VER}）付き" || echo 'MTL が導入できなかったためプラグインなし')）"
+    sub "D-01 ビルド（MTL 連携プラグインなし）"
     run_build "D  FFmpeg" "$EST_FFMPEG_PEAK_MB" "$FLOOR_BIG_MB" ffmpeg build_ffmpeg
     rc=$?
     if [ "$rc" -eq 0 ] && [ -x "${PREFIX}/bin/ffmpeg" ]; then
-        FFMPEG_OK=1
         "${PREFIX}/bin/ffmpeg" -hide_banner -version 2>&1 | head -n 3 | sed 's/^/  /'
-        if [ "$FFMPEG_WITH_MTL" -eq 1 ]; then
-            record PASS D-01 "FFmpegビルド" "${FFMPEG_TAG}＋MTLプラグイン（${FFMPEG_PLUGIN_VER}）でビルド成功" "付録B, CON-SW-06"
-            # 以降は導入済みの ffmpeg だけを使う。プラグインのソースを含め MTL のソースも不要になる
-            reclaim "FFmpeg のソースとビルド生成物、MTL のソース（導入物は ${PREFIX} に残る）" "${SRC_DIR}/ffmpeg" "${SRC_DIR}/mtl"
-        else
-            record PASS D-01 "FFmpegビルド" "${FFMPEG_TAG}（MTL 連携プラグインなし。MTL が導入できなかったため）でビルド成功" "付録B, CON-SW-06"
-            reclaim "FFmpeg のソースとビルド生成物（導入物は ${PREFIX} に残る）" "${SRC_DIR}/ffmpeg"
-        fi
+        record PASS D-01 "FFmpegビルド" "${FFMPEG_TAG}（共有ライブラリ、VAAPI・Opus 有効）でビルド成功" "付録B, CON-SW-06"
+        # 以降は ${PREFIX} に導入された ffmpeg・ライブラリ・ヘッダだけを使う
+        reclaim "FFmpeg のソースとビルド生成物（導入物は ${PREFIX} に残る）" "${SRC_DIR}/ffmpeg"
     else
         if [ "$rc" -eq 2 ]; then
             record SKIP D-01 "FFmpegビルド" "$DISK_NOTE" "付録B"
             nowhy="FFmpeg のビルドを実施していないため未実施"
         else
-            record FAIL D-01 "FFmpegビルド" "パッチ適用・configure・ビルドのいずれかで失敗${DISK_NOTE:+。${DISK_NOTE}}" "付録B, CON-SW-06, CON-HW-01"
+            record FAIL D-01 "FFmpegビルド" "configure またはビルドに失敗${DISK_NOTE:+。${DISK_NOTE}}" "付録B, CON-SW-06, CON-HW-01"
             nowhy="FFmpeg のビルド失敗のため未実施"
         fi
-        record SKIP D-02 "MTLプラグイン" "$nowhy" "付録B（v4.3 以降、本線では不使用）"
         record SKIP D-03 "VAAPI対応ビルド" "$nowhy" "CON-HW-08"
         record_d_hw_untested "$nowhy"
         record SKIP D-05 "Opus" "$nowhy" "IF-RTC-04"
+        record SKIP D-06 "FFmpeg開発構成" "$nowhy" "付録B"
+        record SKIP D-07 "libavリンク確認" "$nowhy" "付録B"
         return
     fi
     local FF="${PREFIX}/bin/ffmpeg" FP="${PREFIX}/bin/ffprobe"
-
-    sub "D-02 MTL 連携プラグイン（参考。付録B v4.3 により本線では使わない）"
-    if [ "$FFMPEG_WITH_MTL" -ne 1 ]; then
-        record SKIP D-02 "MTLプラグイン" "MTL が導入できなかったため、プラグインなしでビルドした（フェーズC を参照）" "付録B（v4.3 以降、本線では不使用）"
-    else
-        local devs h20 h30
-        devs=$("$FF" -hide_banner -devices 2>&1)
-        printf '%s\n' "$devs" | grep -i mtl | sed 's/^/  /'
-        h20=$("$FF" -hide_banner -h demuxer=mtl_st20p 2>&1)
-        h30=$("$FF" -hide_banner -h demuxer=mtl_st30p 2>&1)
-        if printf '%s\n' "$devs" | grep -q 'mtl_st20p' && printf '%s\n' "$devs" | grep -q 'mtl_st30p'; then
-            if printf '%s\n' "$h20" | grep -q -- '-r_port' && printf '%s\n' "$h20" | grep -q -- '-r_rx_ip' \
-               && printf '%s\n' "$h30" | grep -q -- '-r_port'; then
-                record PASS D-02 "MTLプラグイン" "mtl_st20p / mtl_st30p 入力と冗長オプション（r_port, r_rx_ip）を確認" "付録B（v4.3 以降、本線では不使用）"
-            else
-                record FAIL D-02 "MTLプラグイン" "入力デバイスはあるが ST2022-7 冗長オプションが見つからない" "付録B（v4.3 以降、本線では不使用）"
-            fi
-        else
-            record FAIL D-02 "MTLプラグイン" "mtl_st20p / mtl_st30p 入力デバイスが登録されていない" "付録B（v4.3 以降、本線では不使用）"
-        fi
-        sub "参考: mtl_st20p 入力の全オプション"
-        printf '%s\n' "$h20" | sed -n '/AVOptions/,$p' | sed 's/^/  /'
-    fi
 
     sub "D-03 FFmpeg が VAAPI 対応でビルドされているか（GPU は不要）"
     local hw enc flt missing=()
@@ -1286,6 +1500,41 @@ phase_d() {
         record PASS D-05 "Opus" "libopus で48kHz 2chエンコードを確認" "IF-RTC-04"
     else
         record FAIL D-05 "Opus" "libopus エンコーダが無い、またはエンコード失敗" "IF-RTC-04"
+    fi
+
+    # D-06 / D-07: 自前の合成プロセスから FFmpeg のライブラリを使えるか（付録B v4.3、ステップ0 追補3）
+    local avmods=(libavcodec libavutil libavformat)
+    sub "D-06 FFmpeg の開発構成（pkg-config）"
+    local avflags avrc avlib vcodec vformat vutil
+    avflags=$(pkg-config --cflags --libs "${avmods[@]}" 2>&1); avrc=$?
+    avlib=$(pkg-config --variable=libdir libavcodec 2>/dev/null)
+    vcodec=$(pkg-config --modversion libavcodec 2>/dev/null)
+    vformat=$(pkg-config --modversion libavformat 2>/dev/null)
+    vutil=$(pkg-config --modversion libavutil 2>/dev/null)
+    kv "pkg-config --cflags --libs ${avmods[*]}" "$avflags"
+    kv "libdir" "${avlib:-?}"
+    kv "版（期待値）" "libavcodec ${vcodec:-?}（${FFMPEG_LIBAVCODEC_VER}）/ libavformat ${vformat:-?}（${FFMPEG_LIBAVFORMAT_VER}）/ libavutil ${vutil:-?}（${FFMPEG_LIBAVUTIL_VER}）"
+    if [ "$avrc" -ne 0 ]; then
+        record FAIL D-06 "FFmpeg開発構成" "pkg-config --cflags --libs ${avmods[*]} が失敗（${avflags:0:120}）" "付録B, CON-SW-06"
+    elif [ "${avlib#"${PREFIX}"/}" = "$avlib" ] || [ "$vcodec" != "$FFMPEG_LIBAVCODEC_VER" ] \
+         || [ "$vformat" != "$FFMPEG_LIBAVFORMAT_VER" ] || [ "$vutil" != "$FFMPEG_LIBAVUTIL_VER" ]; then
+        record FAIL D-06 "FFmpeg開発構成" "pkg-config が本スクリプトでビルドした ${FFMPEG_TAG} 以外を参照している（libdir=${avlib:-?}、libavcodec ${vcodec:-?}）" "付録B, CON-SW-07"
+    else
+        record PASS D-06 "FFmpeg開発構成" "pkg-config --cflags --libs ${avmods[*]} が成功（${FFMPEG_TAG}: libavcodec ${vcodec} / libavformat ${vformat} / libavutil ${vutil}）" "付録B, CON-SW-06"
+    fi
+
+    sub "D-07 libav のリンク確認（最小の C ソースをコンパイル・リンク。実行しない）"
+    if [ "$avrc" -ne 0 ]; then
+        record SKIP D-07 "libavリンク確認" "pkg-config が使えないため未実施（D-06 を参照）" "付録B"
+    else
+        mkdir -p "$LINKCHECK_DIR"
+        write_av_linkcheck_src "${LINKCHECK_DIR}/av_linkcheck.c"
+        if run_step av-linkcheck link_check "${LINKCHECK_DIR}/av_linkcheck.c" "${LINKCHECK_DIR}/av_linkcheck" "${avmods[@]}"; then
+            show_link_result "${BUILD_LOG_DIR}/av-linkcheck.log" 'libav|libsw|libva|opus'
+            record PASS D-07 "libavリンク確認" "avcodec_find_encoder_by_name（h264_vaapi・libopus）、av_hwdevice_ctx_create（VAAPI）、avformat_alloc_output_context2 等を呼ぶ最小ソースをコンパイル・リンクできた" "付録B, IF-RTC-03, IF-RTC-04, CON-HW-08"
+        else
+            record FAIL D-07 "libavリンク確認" "最小ソースのコンパイルまたはリンクに失敗（${BUILD_LOG_DIR}/av-linkcheck.log を参照）" "付録B, CON-SW-06"
+        fi
     fi
 }
 
@@ -1489,7 +1738,7 @@ HW_PASS=0; HW_FAIL=0; HW_WARN=0; HW_SKIP=0
 for cat in SW HW; do
     printf '\n'
     if [ "$cat" = SW ]; then
-        printf ' ■ ソフトウェア判定の項目 … このOSで確定スタック（付録B）がビルド・動作するか\n'
+        printf ' ■ ソフトウェア判定の項目 … このOSで確定スタック（付録B）がビルド・リンクできるか\n'
     else
         printf ' ■ ハードウェア判定の項目 … この機械が要件（CON-HW-* 等）を満たすか\n'
     fi
@@ -1549,27 +1798,34 @@ printf '========================================================================
 printf ' 最終判定\n'
 printf -- '-----------------------------------------------------------------------------\n'
 printf ' ソフトウェア判定: %s\n' "$SW_J"
-printf '   … このOSで確定スタック（付録B）がビルド・動作するか\n'
+printf '   … このOSで確定スタック（付録B）がビルドでき、自前のプロセスからリンクできるか\n'
 printf ' ハードウェア判定: %s\n' "$HW_J"
 printf '   … この機械が要件（CON-HW-* 等）を満たすか\n'
+printf -- '-----------------------------------------------------------------------------\n'
+printf ' ステップ1に進む条件（2段階）\n'
+printf '   ソフトウェア判定が PASS（検証用 VM で可） → ステップ1の実装に着手してよい\n'
+printf '   対象機でハードウェア判定が PASS           → ステップ1の実機での検証に進んでよい\n'
 printf -- '-----------------------------------------------------------------------------\n'
 if [ "$INFO_ONLY" -eq 1 ]; then
     printf ' → 情報収集のみ（--info-only）のため、ソフトウェア判定は行っていません。\n'
     printf '   ハードウェア判定は、移設先の事前確認の参考にしてください。\n'
 elif [ "$SW_FAIL" -gt 0 ]; then
-    printf ' → ソフトウェアに問題があります。このOSで確定スタックがビルド・動作しない項目があります。\n'
+    printf ' → ソフトウェアに問題があります。このOSで確定スタックがビルド・リンクできない項目があります。\n'
+    printf '   ステップ1の実装にはまだ着手できません。\n'
     printf '   FAIL の項目（要件ID）と、ログ一式を報告してください。\n'
     printf '   別の方式（別のライブラリ・版・コンパイラ等）で代替してはいけません（CON-SW-06）。\n'
 elif [ "$SW_SKIP" -gt 0 ]; then
-    printf ' → ソフトウェア判定が確定していません（SKIP %d件）。\n' "$SW_SKIP"
+    printf ' → ソフトウェア判定が確定していません（SKIP %d件）。ステップ1の実装にはまだ着手できません。\n' "$SW_SKIP"
     printf '   SKIP の理由（前段の失敗、ディスク容量不足等）を解消して再実行してください。\n'
 elif [ "$HW_FAIL" -gt 0 ] || [ "$HW_SKIP" -gt 0 ]; then
-    printf ' → ソフトウェアは成立しています（このOSで確定スタックがビルド・動作する）。\n'
+    printf ' → ソフトウェア判定は PASS です。ステップ1の実装に着手できます。\n'
     printf '   この機械はハードウェア要件を満たしていない（または確認できない）ため、\n'
-    printf '   対象機（デプロイ先の実機）で再実行してください。\n'
-    printf '   ステップ1に進むには、対象機でハードウェア判定も PASS になる必要があります。\n'
+    printf '   ステップ1の実機での検証は、対象機（デプロイ先の実機）で本スクリプトを実行し、\n'
+    printf '   ハードウェア判定が PASS になってから行ってください。\n'
+    printf '   （検証用 VM ではハードウェア判定の FAIL は想定内です）\n'
 else
-    printf ' → ソフトウェア・ハードウェアとも PASS です。ステップ1に進めます。\n'
+    printf ' → ソフトウェア・ハードウェアとも PASS です。\n'
+    printf '   ステップ1の実装に着手でき、この機械が対象機であれば実機での検証にも進めます。\n'
 fi
 if [ $((SW_WARN + HW_WARN)) -gt 0 ]; then
     printf '   WARN が %d 件あります。内容を確認して報告してください。\n' $((SW_WARN + HW_WARN))
