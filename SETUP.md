@@ -11,7 +11,8 @@
 | ステップ | 本書の該当箇所 |
 |---|---|
 | 0 | [ステップ0：環境検証](#ステップ0環境検証) |
-| 1〜7 | 各ステップの完了時に追記します |
+| 1a | [ステップ1a：受信部の中核（ST 2110 受信）](#ステップ1a受信部の中核st-2110-受信) |
+| 1b〜7 | 各ステップの完了時に追記します |
 
 ---
 
@@ -410,6 +411,156 @@ MTL は DPDK を共有ライブラリとして使うため、初期化時に DPD
 
 ---
 
-## ステップ1以降
+## ステップ1a：受信部の中核（ST 2110 受信）
 
-ステップ1以降の検証手順は、各ステップの完了時に本書へ追記します。受け入れ基準（要件定義書 第9章）の検証は、すべて実機で人が行います。
+### 目的
+
+受信部（`receiver/` の `mv-receiver`）が、SDP を正しく解釈し、ST 2110-20（インターレースはフィールド単位）と ST 2110-30 を受信できることを確かめます。受信部の構成と使い方は [receiver/README.md](receiver/README.md) を参照してください。
+
+| 確認 | 内容 | 関係する要件 | 実施する場所 |
+|---|---|---|---|
+| 1 | 付録F の 4 本の SDP を正しく解釈する（A／B のグループ・source IP・ポート・フォーマット） | `FR-VID-07`、`IF-VID-06`、`IF-VID-07`、`IF-AUD-04`、`IF-AUD-05` | VM（MTL 不要） |
+| 2 | GPM と BPM の両方を受信できる | `AC-VID-08` | VM |
+| 3 | `ptime` が 0.12・0.125・1 のいずれでも受信できる | `AC-AUD-03` | VM |
+| 4 | `ts-refclk`（ドメイン・GM）の異なる SDP を拒否しない | `AC-VID-10` | VM |
+| 5 | 2 ポート受信で A 系を止めても受信が続く | `AC-VID-02`、`AC-AUD-02` | **実機のみ**（後述） |
+| 6 | 対応範囲外の SDP を理由つきで拒否する | `FR-VID-03` | VM（MTL 不要） |
+| 7 | 送信を止めると約 1 秒で「信号なし」になる | `FR-GUI-11` | VM |
+| 追加 | SDP の `ptime` と実ストリームが食い違うとき、実ストリームを優先する | `IF-AUD-04` | VM |
+
+### VM での確認（ループバック）
+
+#### 方式
+
+- ステップ0 追補4 の試験台と同じく、MTL の **kernel socket バックエンド**で `lo`（`kernel:lo`）を使い、宛先 `127.0.0.1` へユニキャストで送ります。**パケットは NIC に出ません**
+- 試験台の送信部分を独立したプログラム（`setup/mtl-loopback/mtl-st2110-tx.c`）に切り出し、受信を受信部（`mv-receiver`）に置き換えました。**送信と受信は別のプロセス**です。送る内容は試験用 SDP（`receiver/tests/samples/lb-*.sdp`）で決めます。送信プログラムは、宛先が `127.0.0.0/8` かつポートが `kernel:lo` でなければ送りません
+- 試験用 SDP は `a=group:DUP` で A 系／B 系を持ちますが、**VM では A 系だけを使います**（確認5 の項を参照）
+- 4 つの試験（R1〜R4）を順に行います。各試験は、受信部を先に起動 → 送信を 20 秒 → 送信を止めて 4 秒待つ（信号なしの判定を見る） → 受信部を止める、の順です
+
+| 試験 | 受信部に与える SDP | 送信 | 主に見る確認 |
+|---|---|---|---|
+| R1 | 映像 BPM・ドメイン55・`a=recvonly` ＋ 音声 `ptime:0.12`・ドメイン127 | 同じ SDP | 2（BPM）、3（0.12）、4、7 |
+| R2 | 映像 GPM・ドメイン127（GM 全ゼロ）＋ 音声 `ptime:0.125`・ドメイン55 | 同じ SDP | 2（GPM）、3（0.125）、4、7 |
+| R3 | 映像 BPM ＋ 音声 `ptime:1` | 同じ SDP | 3（1）、7 |
+| R4 | 音声 `ptime:1` と記載した SDP | 実際は 125µs で送る | 追加（`IF-AUD-04`） |
+
+#### 安全上の配慮
+
+ステップ0 追補4 と同じです（ネットワーク設定を変更しない、MTL の初期化前に `vdev_netvsc` の安全確認を必ず通す、hugepages は一時確保だけで終了時に戻す、`nice -n 10` と時間の上限、再起動・サービス停止・パッケージ操作をしない、`/opt/multiviewer/` を作らない）。安全確認は受信部と送信プログラムのそれぞれで、MTL を初期化する前に毎回行います。ビルド物と記録はすべて `/opt/multiviewer-verify/` の下に置き、リポジトリには書きません。
+
+2 つの MTL プロセスを同時に動かすため、lcore（CPU）の割り当ては **指定せず、MTL の共有メモリによる管理に任せます**。MTL v26.09 は DPDK 25.11 以降で `--remap-lcore-ids` を付けて EAL を初期化するため、lcore の番号を指定するとプロセスごとに番号が振り直され、MTL のプロセス間の管理と食い違うからです（`lib/src/dev/mt_dev.c`、`lib/src/mt_sch.c`）。
+
+#### 前提条件
+
+| 項目 | 要件 |
+|---|---|
+| 環境検証 | `verify-environment.sh` のソフトウェア判定が PASS していること |
+| 権限 | root（`sudo`） |
+| メモリ | hugepages として一時的に 2GiB（足りなければ 1GiB）を確保し、さらに OS 用に 768MiB を残せること。受信部と送信プログラムの 2 プロセスで使います |
+| CPU | 4 コア以上を推奨。2 つのプロセスがそれぞれ MTL のスケジューラ用に CPU を 1 つ以上使います。足りないと `receiver.log`／`tx.log` に `no available lcore` と出ます |
+
+#### 実行する
+
+リポジトリの最上位で実行します。
+
+```bash
+# 確認1・確認6（MTL 不要）と安全確認だけを先に行う場合（hugepages も MTL も触らない）
+sudo PREFLIGHT_ONLY=1 bash setup/mtl-loopback/run-receiver-loopback.sh
+
+# 本番の実行（4 つの試験で 3〜5 分ほど）
+sudo bash setup/mtl-loopback/run-receiver-loopback.sh
+```
+
+次の環境変数で動作を変えられます（通常は指定不要です）。
+
+| 変数 | 既定値 | 意味 |
+|---|---|---|
+| `RUN_S` | 20 | 各試験で送信する秒数 |
+| `SETTLE_S` | 4 | 送信を止めてから受信部を止めるまでの秒数 |
+| `SCENARIOS` | `R1 R2 R3 R4` | 実行する試験（例 `SCENARIOS="R1"`） |
+| `HUGEPAGES_2M` | 1024 | 確保する 2MiB ページ数の目標（足りなければ 512 まで下げる） |
+| `MEM_RESERVE_MB` | 768 | hugepages に回さず OS 用に残すメモリ（MiB） |
+| `PREFLIGHT_ONLY` | 0 | 1 にすると確認1・確認6・安全確認までで終了する |
+
+hugepages が元に戻らなかった場合の戻し方は、ステップ0 追補4 と同じです。
+
+#### 結果を読む
+
+画面の最後（`report.txt` と同じ内容）に、確認1〜7 と追加項目の判定が出ます。各試験の詳細は `R1/judge.txt` 等にあります。
+
+| 判定に使う値（`R*/summary.txt`） | PASS の条件 |
+|---|---|
+| 映像のフィールド数・受信レート | 送信秒数 × 59.94 の 8 割以上、レートは 59.94 ±2% |
+| `video.field_lines_*`・`video.height_full_max` | 540 ライン（`st_frame_data_height()`）、`st_frame.height` は 1080（付録F-5） |
+| `video.data_size`・`video.linesize` | 2,592,000 バイト・4,800 バイト（付録F-5） |
+| `video.parity_errors`・`video.rtp_grid_errors` | 0（第1／第2が RTP 時刻と整合し、RTP 時刻が 1 フィールド周期に乗る） |
+| `video.incomplete` | フィールド数の 1% 以下 |
+| `audio.rate_hz` | 48,000 ±1% |
+| `audio.ptime_us_used` | R1・R2・R4 は 125、R3 は 1000 |
+| `audio.peak_dbfs_ch1`／`ch2` | −6.02／−12.04 dBFS（±0.5）。送信は ch ごとに振幅を変えており、先頭 2ch を正しく取り出せているかを見る |
+| `*.no_signal_events`・`*.no_signal_delay_ms` | 受信中→信号なし が 1 回以上、最後にパケットを確認してから判定まで 900〜1600 ms |
+
+`receiver.log` には受信部の出力（SDP の解釈結果、受信状態の変化、5 秒ごとの統計）がそのまま残ります。統計の「経路差」「採用割合」は、VM では 1 系統の受信のため「取得不可（1 系統のみ受信）」と出るのが正常です。
+
+終了コードは、0＝すべて PASS（確認5 は VM では実施不可）、1＝FAIL あり、3＝準備の失敗または安全確認で中止 です。
+
+#### 確認5 を VM で行えない理由
+
+MTL は、受信セッションの 2 つのポート（P と R）を **MTL のポート名で** 初期化済みのポートに対応付けます（`lib/src/mt_util.c` の `mt_build_port_map`）。`kernel:lo` を P と R の両方に指定すると、2 つとも同じポートに対応付けられ、`map to same port` でセッションの作成に失敗します。`mtl_init` は同名のポートを警告だけで受け付けますが（`lib/src/mt_main.c`）、セッションの段階で通りません。lo 以外に安全に使えるインターフェースは無く（SSH の NIC 1 つ）、インターフェースの追加や設定の変更は禁止しています。このため、確認5 と ST 2022-7 の許容経路差の計測は実機で行います。
+
+#### 報告する
+
+結果は `/opt/multiviewer-verify/logs/receiver-loopback-YYYYMMDD-HHMMSS/` に保存されます。このディレクトリをまとめて共有してください。
+
+| ファイル | 内容 |
+|---|---|
+| `report.txt` | 判定のまとめ（画面に表示されたもの） |
+| `test_sdp.txt` | SDP の単体試験の結果（確認1・確認6） |
+| `appf-sdp.txt` | 付録F の 4 本から取り出した値（`key=value`） |
+| `check-sdp.txt`、`check-sdp/` | `mv-receiver --check-sdp` による受理・拒否と理由 |
+| `R1/`〜`R4/` | 各試験の `receiver.log`・`tx.log`・`summary.txt`・`stats.jsonl`・`fields.csv`・`judge.txt`（R1 は `dump/` に 2 フィールド） |
+| `preflight-*.txt` | 安全確認の結果 |
+| `env.txt`、`build.log` | 実行環境、ビルドのログ |
+
+```bash
+sudo tar -czf ~/receiver-loopback-logs.tar.gz -C /opt/multiviewer-verify/logs "$(sudo ls -t /opt/multiviewer-verify/logs | grep '^receiver-loopback-' | head -n1)"
+sudo chown "$USER" ~/receiver-loopback-logs.tar.gz
+```
+
+#### 後片付け（ステップ1a の VM 確認の分）
+
+```bash
+sudo rm -rf /opt/multiviewer-verify/receiver-loopback /opt/multiviewer-verify/logs/receiver-loopback-*
+```
+
+### 実機での確認（確認5 と ST 2022-7 の許容経路差）
+
+対象機（2 ポートの 10G NIC）に、`a=group:DUP` を持つ実機の Sender（付録F の Xscend、FA-1616 等）を接続して行います。ハードウェア判定（ステップ0 の手順）が済んでいることが前提です。
+
+`mv-receiver` は、対象機で `sudo PREFLIGHT_ONLY=1 bash setup/mtl-loopback/run-receiver-loopback.sh` を実行すると `/opt/multiviewer-verify/receiver-loopback/mv-receiver` にビルドされます（確認1・確認6 も同時に行われます）。以下の `mv-receiver` はこのパスを指します。hugepages は、ループバック検証と同じく一時的に確保してください（`echo 1024 | sudo tee /sys/kernel/mm/hugepages/hugepages-2048kB/nr_hugepages`。終わったら元の値に戻す）。
+
+1. **Sender の SDP を対象機に保存します**（リポジトリには入れません）。保存した SDP を `mv-receiver --check-sdp --kv --video-sdp <ファイル>` で確かめ、A 系／B 系の宛先・source IP が Sender の設定どおりであることを確認します
+2. **2 ポートで受信を始めます。** `<A系のIF>`／`<B系のIF>` は対象機のメディア用 NIC です。AF_XDP（本番の方式）なら `native_af_xdp:<IF>`、まず簡単に確かめるなら `kernel:<IF>` を使います
+
+   ```bash
+   sudo mv-receiver --video-sdp video.sdp --audio-sdp audio.sdp \
+        --port-a native_af_xdp:<A系のIF> --port-b native_af_xdp:<B系のIF> \
+        --stats-interval 1 --stats-json stats.jsonl --summary summary.txt --field-log fields.csv
+   ```
+
+   1 秒ごとの統計に、系統ごとの状態・損失、補完後の損失（`補完後=`）、経路差（B−A、ms）と許容範囲の判定、採用割合が出ます
+3. **確認5：** 受信中に A 系のケーブルを抜く（またはスイッチで A 系のポートを止める）。次をすべて満たせば PASS です。抜いている間に B 系だけで受信が続いていることを、統計と `summary.txt` で確かめます
+   - 映像・音声とも全体の状態が「受信中」のまま、A 系だけが「信号なし」になる
+   - 映像のフィールドのレートが 59.94 のまま。抜いた瞬間を除き、欠けたフィールド（`欠け`）と補完後の損失が増えない
+   - 音声のフレームが途切れない
+4. **復旧：** A 系を戻し、A 系が「受信中」に戻ることを確かめます（`AC-VID-03`）
+5. **経路差の記録：** 平常時の経路差（B−A の平均・最小・最大）を記録します。`stats.jsonl` の `path_diff` にも残ります。許容範囲の判定は暫定基準（1 フィールド時間 ≒ 16.7ms）で、許容経路差の実測後に見直します
+6. **許容経路差の計測（付録B「早期に決めるべき事項」6）：** 遅延を加えられる環境（ネットワークエミュレータ、スイッチの機能等）で、B 系に遅延 *d* を加え、先着する A 系に損失を与えた状態で、補完後の損失（`unrecovered`）や欠けたフィールドが増え始める *d* を探します。MTL の実装から見積もった目安は、映像が約 17〜33ms（2 フィールドの枠で並べ替えるため、最悪で約 1 フィールド強）、音声は開いている 1 フレーム（既定 10ms、`--audio-frame-ms`）の残りの範囲で、最悪で 1 パケット時間程度です。この見積もりの確認が計測の目的です
+
+終了は Ctrl+C です。結果（標準出力、`stats.jsonl`、`summary.txt`、`fields.csv`）を共有してください。
+
+---
+
+## ステップ1b以降
+
+ステップ1b以降の検証手順は、各ステップの完了時に本書へ追記します。受け入れ基準（要件定義書 第9章）の検証は、すべて実機で人が行います。

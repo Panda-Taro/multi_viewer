@@ -1,0 +1,12 @@
+v=0
+o=- 1 1 IN IP4 192.0.2.1
+s=ng-video-jxsv
+i=ST2110-22（JPEG XS。IF-VID-04）
+t=0 0
+m=video 50020 RTP/AVP 98
+c=IN IP4 239.1.1.1/64
+a=source-filter: incl IN IP4 239.1.1.1 192.0.2.1
+a=rtpmap:98 jxsv/90000
+a=fmtp:98 packetmode=0; profile=High444.12; level=1k-1; sublevel=Sublev3bpp; sampling=YCbCr-4:2:2; width=1920; height=1080; exactframerate=30000/1001; depth=10; interlace
+a=ts-refclk:ptp=IEEE1588-2008:00-90-56-FF-FE-08-A7-E4:55
+a=mediaclk:direct=0
