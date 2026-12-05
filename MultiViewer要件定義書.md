@@ -3,7 +3,7 @@
 | 項目 | 内容 |
 |---|---|
 | 文書名 | MultiViewer 要件定義書 |
-| 版数 | 4.8 |
+| 版数 | 5.0 |
 | 作成日 | 2026-11-23 |
 | 対象システム | ST2110 マルチビューア（PCベース・Receiver専用） |
 
@@ -11,6 +11,8 @@
 
 | 版数 | 日付 | 変更内容 |
 |---|---|---|
+| 5.0 | 2026-12-06 | ループバック試験の準備中に判明した事項を反映。**MTLの`st_frame.height`はインターレース時も1080を返し、フィールドの高さは`st_frame_data_height()`から得る**ことを付録BとF-4に明記（`height`をフィールド高さとして使うと誤実装になるため）。**Hyper-V環境でDPDKの`vdev_netvsc`が自動動作しうる**ことを付録F-4に記録（検証環境の安全）。付録B-1のlibbpfの回避策の記録を実際の指定（`-std=gnu89`を併用）に合わせて訂正 |
+| 4.9 | 2026-12-05 | **環境検証のソフトウェア判定がPASS（24項目）したことを受け、`CON-SW-07`の記録を整備。** 付録B-1（検証済みバージョンとビルド時の回避策）を新設し、MTL v26.09／DPDK v26.07／xdp-tools 1.6.3・libbpf 1.5.0／FFmpeg n7.0.3／MediaMTX v1.21.4／linuxptp v4.4 と、Ubuntu 26.04固有の回避策2件（libbpfへの`-Wno-error=discarded-qualifiers`、MTLへの`-Wno-error=format-truncation`）を記録。付録A-4 留意点7に確認済みの旨を追記。付録F-4に2回目の実行結果（libmtl／libavのリンク確認、MediaMTXのWHEP応答、ディスク使用量の実測）と、未確認事項（インターレースの実行時挙動、ST2022-7の許容経路差）を追記 |
 | 4.8 | 2026-12-01 | 付録F-4の技術的記述を訂正。**libbpfのビルド失敗の原因はGCC 15のC23既定化ではなく、glibc 2.43の変更**（`_GNU_SOURCE`が`_ISOC23_SOURCE`を定義するため`-std`の指定では回避できない）であることが上流ソースの確認により判明したため、記述を差し替えた。**MTLがmesonの`werror`オプションを用いていない**（`buildtype`がdebug以外のとき`c_args`に`-Werror`を直接追加）ことも追記 |
 | 4.7 | 2026-12-01 | 環境検証（ステップ0）の結果を反映。**他の時刻同期デーモン（`systemd-timesyncd`／`chrony`）の停止・無効化を要件化**（`NFR-DEP-11`、`AC-DEP-11`、付録A-3の記述を一般化）。検証機では`chrony`が稼働していたため、両方を検出して処理することとした。**MediaMTXでSTUN/TURNを無効化する際に`webrtcIPsFromInterfaces`または`webrtcAdditionalHosts`の設定が必須であること**を明記（`IF-RTC-07`、付録B）。付録F-4（環境検証の結果）を新設し、Ubuntu 26.04のGCC 15に起因するlibbpf・MTLのビルド失敗を記録 |
 | 4.6 | 2026-12-01 | 実機SDPに関する補足を反映。**付録Fに「観測例であり対応範囲を定めるものではない」旨の注記を追加**し、特定のアドレス・ラベル・値・Sender台数への特化を明示的に禁止。**SDPの`ts-refclk`を受信可否の判断に用いないことを要件化**（`FR-VID-08`、`AC-VID-10`、`FR-CHK-16`に追記）。Senderごとにグランドマスターが異なるのは正常であることを付録F-3に明記。`ptime`の方言の扱いを具体化（`0.12`と`0.125`はいずれも125µsとして解釈、1msも対応。`IF-AUD-04`、`IF-AUD-05`、`AC-AUD-03`）。パケット化間隔はSDPの記載を一次情報とし、RTPタイムスタンプで突合する方針に整理 |
@@ -1083,6 +1085,7 @@ ST2110の受信ライブラリには独自のPTPクライアントを内蔵す�
 5. **IPMI／BMCを持たない。** `CON-HW-07`の復旧手段は物理コンソール（HDMI＋キーボード）となる
 6. **24時間運用時の熱設計は実測による確認が必要**
 7. **OSをUbuntu Server 26.04 LTS系とする場合（`CON-HW-01`）、ST2110系ライブラリの当該バージョンでの動作を事前に確認すること。** リリースから日が浅いLTSでは、ディストリビューションのパッケージが未提供でソースからのビルドが必要になる場合がある
+   - **【2026-12-05 確認済み】** 検証の結果、MTL・DPDK・FFmpeg・MediaMTX・linuxptpのいずれもUbuntu 26.04でビルドでき、自前プロセスからリンクできることを確認した。ただし**libbpfとMTLについてはビルド時の回避策を要した**（付録B-1、付録F-4）。本留意点のリスクはソフトウェア面では解消している。
 
 ### A-5　WebRTCの低遅延化について
 
@@ -1187,7 +1190,7 @@ SMPTE ST 2110-20 では、インターレース映像の**各フィールドが�
 |---|---|---|
 | OS／ドライバ層 | Ubuntu Server 26.04 LTS系＋AF_XDP | `CON-HW-01`、`CON-HW-04` |
 | 時刻同期層 | linuxptp（ptp4l / phc2sys） | `CON-SW-01`、`CON-SW-02`。`clientOnly`を有効にすること（`FR-PTP-05`、付録A-3） |
-| メディア処理層 | **Media Transport Library（MTL）** | ST2110-20/-30受信とST2022-7マージに用いる。**自前の受信プロセスから`st20p`／`st30p`パイプラインAPIを直接使用する**（FFmpeg連携プラグインは用いない。理由は下記注記）。インターレースは`interlaced=true`を指定し、**フィールド単位（1920×540を毎秒59.94枚）で受信**する。`second_field`と`rtp_timestamp`によりフィールド順序を保持する（`FR-CMP-07`、`FR-CMP-08`） |
+| メディア処理層 | **Media Transport Library（MTL）** | ST2110-20/-30受信とST2022-7マージに用いる。**自前の受信プロセスから`st20p`／`st30p`パイプラインAPIを直接使用する**（FFmpeg連携プラグインは用いない。理由は下記注記）。インターレースは`interlaced=true`を指定し、**フィールド単位（1920×540を毎秒59.94枚）で受信**する。`second_field`と`rtp_timestamp`によりフィールド順序を保持する（`FR-CMP-07`、`FR-CMP-08`）。**【実装上の注意】`st_frame.height`はインターレース時も全体の高さ（1080）を返す。1フィールドの実データは540ラインであり、フィールドの高さは`st_frame_data_height()`から得ること。`height`をそのままフィールドの高さとして用いてはならない** |
 | 映像・音声処理層 | **FFmpeg（ライブラリとして使用）** | `libavcodec`（`h264_vaapi`、Opus）、`libavutil`（VAAPIハードウェアコンテキスト）、`libavformat`（配信出力）を自前の合成プロセスから使用する。スケーリング・合成・H.264エンコードはGPUへオフロードする（VAAPI／Quick Sync、付録A-4、`CON-HW-08`）。低遅延設定は`IF-RTC-03`に従う |
 | 配信層 | **MediaMTX** | WHEPで配信する。ICE設定でSTUN/TURNを無効化する（`webrtcICEServers2: []`）。**あわせて`webrtcIPsFromInterfaces: true`または`webrtcAdditionalHosts`のいずれかを設定する必要がある**（両方が空だと起動に失敗する。付録F-4）。`IF-RTC-07` |
 | 外部制御層 | **自前実装** | NMOS（IS-04/IS-05）とREST API（`IF-API-*`）は**同一プロセスで実装し、設定ストアを共有する**（状態の一本化、`FR-API-07`、`FR-NMS-12`） |
@@ -1202,6 +1205,29 @@ SMPTE ST 2110-20 では、インターレース映像の**各フィールドが�
 > したがって、**出力の時刻を自ら持つ合成ループ**を実装する必要がある。メディア処理層にMTL、映像処理層にFFmpegを用いるという構成は維持しており（`CON-SW-06`）、変更されたのは両者の結合方法のみである。
 
 > **確定扱いとする理由：** 本システムは実装をAIコーディングに委ねる。層ごとの方式が「推奨」のままだと、ステップごとに異なる判断がなされ、あるステップでMTLのビルドに失敗したときに黙って別方式へ乗り換える、といったことが起こる。そうなると権限設計（付録E-2）、サービス分割（付録E-1）、低遅延設定（`IF-RTC-03`）がすべて前提を失う。**どの方式が最適かという問題ではなく、途中で変わらないことに価値がある**ため確定とする。
+
+### B-1　検証済みバージョンとビルド時の回避策（`CON-SW-07`の記録）
+
+Ubuntu Server 26.04.1 LTS（カーネル7.0.0-44、glibc 2.43、GCC 15.2.0）上で、下表の構成によりビルドとリンクが成立することを確認済み（2026-12-05、付録F-4）。
+
+| 構成要素 | 固定値 | 備考 |
+|---|---|---|
+| MTL | **v26.09**（`9762c314ed24`） | ビルド結果は`MTL 26.09.0.REL`。**AF_XDPバックエンド有効** |
+| DPDK | **v26.07** ＋ MTL同梱パッチ | MTLの`versions.env`が指定。ビルド結果は`libdpdk 26.07.0_mtl_` |
+| xdp-tools / libbpf | **1.6.3 / 1.5.0** | 同上。`libxdp 1.6.3` |
+| FFmpeg | **n7.0.3**（共有ライブラリ） | `libavcodec 61.3.100` / `libavformat 61.1.100` / `libavutil 59.8.100`。VAAPI・Opus有効。**MTL連携プラグインは組み込まない**（本文の理由を参照） |
+| MediaMTX | **v1.21.4** | sha256検証済み |
+| linuxptp | **v4.4** | `clientOnly`が利用可能。aptにも`4.4-0ubuntu1`がある |
+| 日本語フォント | Noto Sans JP Regular（SIL OFL 1.1） | `FR-CHK-32`。ライセンスファイルを同梱 |
+
+**ビルド時に必要な回避策（Ubuntu 26.04固有）：**
+
+| 対象 | 指定 | 理由 |
+|---|---|---|
+| libbpf | `EXTRA_CFLAGS` に **`-std=gnu89 -Wno-error=discarded-qualifiers`** | glibc 2.43のconst伝播マクロと`-Werror`の組み合わせによる（付録F-4）。**`-std`だけでは回避できない**ため`-Wno-error=`が本体であり、`-std=gnu89`はlibbpf本来の指定の復元（xdp-tools側の`lib/Makefile`が上書きしてしまうため）である |
+| MTL | `CFLAGS`／`CXXFLAGS` に **`-Wno-error=format-truncation`** | `_FORTIFY_SOURCE`強化による`st40_pipeline_rx.c`の誤検知。MTLはmesonの`werror`オプションを用いず`c_args`に`-Werror`を直接追加するため、`-Dwerror=false`は効かない |
+
+いずれも**警告の致命化を解除するだけであり、警告自体はログに残す。** ソースの改変、バージョンの変更、コンパイラの変更は行っていない（`CON-SW-06`）。
 
 **設計工程で早期に決めるべき事項（方式選定ではなく、確定方式の内部設計）：**
 
@@ -1378,6 +1404,8 @@ WebGUIには認証を設けるが（`NFR-SEC-01`）、REST APIには設けない
 
 Hyper-V上の検証用VM（Ubuntu 26.04.1 LTS、カーネル7.0.0-44）で`verify-environment.sh`を実行した結果のうち、**ハードウェアに依存せず要件に影響する事項**を記録する。ハードウェア要件（`CON-HW-*`）の検証は実機で別途行う。
 
+> **結論（2026-12-05、2回目の実行）：ソフトウェア判定はPASS（24項目すべて）。** 付録Bの確定スタックはUbuntu 26.04でビルドでき、自前のプロセスからリンクできる。採用バージョンと必要な回避策は付録B-1に記録した。以下は1回目（2026-11-30）に検出した事象と、その後の確認結果である。
+
 | 事項 | 内容 | 要件 |
 |---|---|---|
 | カーネルのAF_XDP機能 | `CONFIG_BPF_SYSCALL` / `CONFIG_XDP_SOCKETS` / `CONFIG_BPF_JIT` がいずれも有効。**Ubuntu 26.04のカーネルはAF_XDPを利用できる** | `CON-HW-04`、`CON-DEV-02` |
@@ -1388,5 +1416,28 @@ Hyper-V上の検証用VM（Ubuntu 26.04.1 LTS、カーネル7.0.0-44）で`verif
 | **MediaMTXのICE設定** | `webrtcICEServers2: []`（STUN/TURN無効）だけでは起動しない。**`webrtcIPsFromInterfaces: true`または`webrtcAdditionalHosts`のいずれかが必要**（「at least one between 'webrtcIPsFromInterfaces' or 'webrtcAdditionalHosts' must be filled」）。ホスト候補を広告する先が無いためである | `IF-RTC-07`、`FR-STR-01` |
 | **時刻同期デーモン** | 検証機では`systemd-timesyncd`は未導入で、代わりに**`chrony`が稼働**していた（`timedatectl`のNTP同期=yes）。導入イメージによって異なるため、セットアップでは**両方を検出して停止・無効化する**こと | `NFR-DEP-11`、付録A-3 |
 | その他の観測 | `avahi-daemon`・`NetworkManager`は未導入、`systemd-networkd`が稼働、netplan設定は`00-installer-config.yaml`、Secure Bootは無効 | `FR-NMS-02`、`FR-GUI-25` |
+
+**2回目の実行（2026-12-05）で確認できたこと：**
+
+| 項目 | 結果 | 要件 |
+|---|---|---|
+| MTLのビルド | **成功。`MTL 26.09.0.REL`、AF_XDPバックエンド有効。** `MtlManager`とXDPプログラム`mtl.xdp.o`が生成された | 付録B、`CON-HW-04`、付録E-1 |
+| **libmtlのリンク確認** | `mtl_init`、`st20p_rx_create`（**`interlaced`、2ポート指定**）、`get_frame`（**`height`・`second_field`・`rtp_timestamp`の参照**）、`st30p_rx_create`を呼ぶ最小ソースがコンパイル・リンクできた。**v4.3で確定した受信方式に必要なAPIが実在することの裏付けである**（ただし実行時の挙動は未確認） | 付録B、`FR-VID-02`、`FR-AUD-02`、`FR-CMP-07`、`FR-CMP-08` |
+| FFmpegのビルド | **成功。** n7.0.3（共有ライブラリ）。`vaapi`／`h264_vaapi`／`scale_vaapi`／`overlay_vaapi`／`hwupload`が組み込まれている。Opusで48kHz 2chエンコードを確認 | 付録B、`CON-HW-08`、`IF-RTC-03`、`IF-RTC-04` |
+| **libavのリンク確認** | `avcodec_find_encoder_by_name`（`h264_vaapi`・`libopus`）、`av_hwdevice_ctx_create`（VAAPI）、`avformat_alloc_output_context2`を呼ぶ最小ソースがコンパイル・リンクできた | 付録B、`IF-RTC-03` |
+| MediaMTXのWHEP | `webrtcICEServers2: []`（STUN/TURN無効）と`webrtcAdditionalHosts`の併用で起動し、WHEPエンドポイントが応答（OPTIONS=204） | `IF-RTC-01`、`IF-RTC-07`、`NFR-SEC-03` |
+| ディスク使用量の実測 | ビルド中の増加は DPDK 1.8GiB、FFmpeg 0.5GiB、その他は各0.1GiB以下。**空き2.7GiBの環境で全フェーズが完了した**（中間生成物を各フェーズ後に削除する実装のため）。当初の見積もり（4.3GiB必要）は過大であった | `NFR-DEP-08` |
+
+**ループバック試験の準備中に判明した事項（2026-12-06）：**
+
+| 事項 | 内容 | 影響 |
+|---|---|---|
+| **`st_frame.height`の値** | MTLは`st_frame.height`に**インターレース時も全体の高さ（1080）**を返す。1フィールドの実データは540ラインであり（`data_size`は`st20_frame_size >> 1`）、フィールドの高さは**`st_frame_data_height()`**から得る（上流`doc/design.md` 6.6節） | **`height`をフィールドの高さとして使うと誤実装になる**（付録B、`FR-CMP-01`）。ステップ1で必ず踏まえること |
+| **Hyper-V環境での`vdev_netvsc`** | MTLはDPDKを共有ライブラリとして用いるため、初期化時にDPDKの全PMDが読み込まれる。そのうち**`vdev_netvsc`はHyper-V上で指定がなくても自動的に動作し、IPアドレスを持たないNetVSCインターフェースにTAPを被せる**（DPDK v26.07）。SSH用のNICはIPアドレスを持つため対象外となるはずだが、**検証用VMでMTLを起動する際は、事前に読み取りのみの安全確認を行い、確認できない場合は実行しないこと。** 本番の対象機（物理サーバー）にはNetVSCが存在しないため該当しない | 検証環境の安全（`NFR-DEP-06`の趣旨） |
+
+> **未確認の事項：** 上記のうち実測によるものはビルドとリンクの確認までであり、**実行時の挙動は確認していない。** 特に次の2点は実測が必要である。
+>
+> 1. `interlaced=true`で受信したときのバッファ高さ（540か1080か）、`second_field`の設定、フィールドの到着順序（v4.3の受信方式の前提、付録B）
+> 2. ST2022-7マージが許容する経路差（付録Bの「早期に決めるべき事項」6）
 
 > **ツールチェーンに関する所見：** Ubuntu 26.04の環境（glibc 2.43、GCC 15）は、**C23由来のconst伝播マクロ**（glibc側）と`_FORTIFY_SOURCE`の強化により、それ以前の環境を前提に書かれたソースを`-Werror`付きでビルドすると失敗させる。**原因がコンパイラ側かライブラリ側かは切り分けを要する。** 本件の`libbpf`はglibc側の変更であり、`-std`の指定では回避できなかった。付録A-4 留意点7で懸念していた事象が実際に現れた形である。**ただしDPDKという最大の依存がビルドできている点から、これらは深い非互換ではなくビルド設定で回避しうる性質のものと考えられる。** 回避できない場合はUbuntu 24.04 LTSへの変更を検討する（`CON-HW-01`の改訂を要する）。

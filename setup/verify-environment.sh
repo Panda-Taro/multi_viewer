@@ -171,23 +171,29 @@ MTL_EXTRA_CFLAGS="-Wno-error=format-truncation"
 
 # -----------------------------------------------------------------------------
 # 必要ディスク容量の見積もり（MiB）。A-05 の表示と、各ビルド前の容量確認に使う。
-#   実測していない見積もりである。実行時に各ビルドで実際に増えた量をログに残すので、
-#   次回以降はその実測値で見直す。
+#   *_PEAK は、検証用 VM での実測（ステップ0 追補4 時点。各ビルドの直後・中間生成物の削除前に
+#   増えていた量: DPDK 約 1.8GiB、FFmpeg 約 0.5GiB、その他は各 0.1GiB 以下）に余裕を加えた値。
+#   *_KEEP と EST_APT_MB は個別には実測していない見積もり（終了時に表示される
+#   「/opt/multiviewer-verify の現在の使用量」が KEEP の合計の実測に当たる）。
+#   実行時に各ビルドで実際に増えた量をログに残すので、引き続きその実測値で見直す。
 #   *_PEAK: そのビルドの作業中に /opt 側で増える量（ソース＋中間生成物＋導入物）
 #   *_KEEP: そのビルドの後、中間生成物を削除して残る量（導入物）
 #   FLOOR_*: 空きがこれを下回る場合はビルドを始めない（途中で容量が尽きて
-#            ファイルシステムを満杯にしないため）。見積もりより小さい値にしてあり、
-#            空きが FLOOR 以上・見積もり未満の場合は注意を表示して実施する。
+#            ファイルシステムを満杯にしないため）。大きなビルドでは見積もりの半分以下にしてあり、
+#            空きが FLOOR 以上・見積もり未満の場合は注意を表示して実施する。小さなビルドでは
+#            見積もりより大きいことがあるが、ログ等の書き込みの余地として最低限この空きを求める。
 # -----------------------------------------------------------------------------
 EST_APT_MB=1500          # フェーズB の依存パッケージ（/usr 側。/opt と同じファイルシステムなら合算する）
-EST_XDP_PEAK_MB=300;     EST_XDP_KEEP_MB=50
-EST_DPDK_PEAK_MB=4000;   EST_DPDK_KEEP_MB=1200
-EST_MTL_PEAK_MB=1000;    EST_MTL_KEEP_MB=150     # 成功時は C-07 の後に MTL のソースごと削除する
-EST_FFMPEG_PEAK_MB=3000; EST_FFMPEG_KEEP_MB=500
-EST_MTX_PEAK_MB=200;     EST_MTX_KEEP_MB=120
-EST_PTP_PEAK_MB=100;     EST_PTP_KEEP_MB=20
-FLOOR_BIG_MB=1024        # DPDK / MTL / FFmpeg
-FLOOR_SMALL_MB=256       # その他
+EST_XDP_PEAK_MB=150;     EST_XDP_KEEP_MB=20
+EST_DPDK_PEAK_MB=2400;   EST_DPDK_KEEP_MB=600
+EST_MTL_PEAK_MB=200;     EST_MTL_KEEP_MB=100     # 成功時は C-07 の後に MTL のソースごと削除する
+EST_FFMPEG_PEAK_MB=700;  EST_FFMPEG_KEEP_MB=150
+EST_MTX_PEAK_MB=150;     EST_MTX_KEEP_MB=120
+EST_PTP_PEAK_MB=50;      EST_PTP_KEEP_MB=10
+DISK_MARGIN_PCT=150      # 推奨する空き = 必要量 × 1.5（実測に基づく見積もりのため。未実測の頃は 2 倍）
+FLOOR_BIG_MB=1024        # DPDK
+FLOOR_MID_MB=512         # FFmpeg
+FLOOR_SMALL_MB=256       # その他（xdp-tools / libbpf、MTL、MediaMTX、linuxptp）
 
 # -----------------------------------------------------------------------------
 # パス
@@ -515,7 +521,7 @@ phase_a_disk() {
     inst=$(dpkg-query -W -f='${Status}\n' clang llvm gcc-multilib 2>/dev/null | grep -c 'install ok installed')
     if [ "$same_fs" -eq 1 ] && [ "${inst:-0}" -lt 3 ]; then apt_mb=$EST_APT_MB; fi
 
-    log "  本スクリプトの必要容量（見積もり。未実測。各ビルドの後に中間生成物を削除する前提）"
+    log "  本スクリプトの必要容量（見積もり。ピークは検証用 VM での実測に余裕を加えた値。各ビルドの後に中間生成物を削除する前提）"
     log "    B  依存パッケージ（/usr 側）: 約 $(fmt_gib "$EST_APT_MB") GiB（/opt と同じファイルシステム: $([ "$same_fs" -eq 1 ] && echo はい || echo いいえ)、$([ "${inst:-0}" -ge 3 ] && echo '主要パッケージは導入済み' || echo '未導入')）"
     for spec in "C  xdp-tools / libbpf:${EST_XDP_PEAK_MB}:${EST_XDP_KEEP_MB}" \
                 "C  DPDK＋MTLパッチ:${EST_DPDK_PEAK_MB}:${EST_DPDK_KEEP_MB}" \
@@ -529,9 +535,9 @@ phase_a_disk() {
         log "    ${label}: 作業中 約 $(fmt_gib "$p") GiB → 完了後に残る量 約 $(fmt_gib "$k") GiB"
     done
     need=$((peak + apt_mb))
-    rec=$((need * 2))
+    rec=$((need * DISK_MARGIN_PCT / 100))
     kv "必要量（ピーク時）" "約 $(fmt_gib "$need") GiB（/opt 側のピーク $(fmt_gib "$peak") GiB ＋ apt $(fmt_gib "$apt_mb") GiB）"
-    kv "推奨する空き" "$(fmt_gib "$rec") GiB 以上（見積もりが未実測のため 2 倍の余裕を見る）"
+    kv "推奨する空き" "$(fmt_gib "$rec") GiB 以上（必要量に $((DISK_MARGIN_PCT - 100))% の余裕を見る）"
     kv "完了後に残る量" "約 $(fmt_gib "$run") GiB（/opt/multiviewer-verify。不要になれば削除できる）"
     kv "実質の空き" "$(fmt_gib "$eff") GiB"
     if [ "$eff" -ge "$rec" ]; then
@@ -1232,7 +1238,7 @@ phase_c() {
 
     sub "C-04 MTL"
     local mtl_rc mtl_disk_note
-    run_build "C  MTL" "$EST_MTL_PEAK_MB" "$FLOOR_BIG_MB" mtl build_mtl
+    run_build "C  MTL" "$EST_MTL_PEAK_MB" "$FLOOR_SMALL_MB" mtl build_mtl
     mtl_rc=$?
     mtl_disk_note=$DISK_NOTE
     if [ "$mtl_rc" -eq 2 ]; then
@@ -1389,7 +1395,7 @@ phase_d() {
     local rc nowhy
 
     sub "D-01 ビルド（MTL 連携プラグインなし）"
-    run_build "D  FFmpeg" "$EST_FFMPEG_PEAK_MB" "$FLOOR_BIG_MB" ffmpeg build_ffmpeg
+    run_build "D  FFmpeg" "$EST_FFMPEG_PEAK_MB" "$FLOOR_MID_MB" ffmpeg build_ffmpeg
     rc=$?
     if [ "$rc" -eq 0 ] && [ -x "${PREFIX}/bin/ffmpeg" ]; then
         "${PREFIX}/bin/ffmpeg" -hide_banner -version 2>&1 | head -n 3 | sed 's/^/  /'
