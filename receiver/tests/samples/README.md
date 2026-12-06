@@ -1,6 +1,6 @@
 # 試験用 SDP
 
-受信部（`receiver/`）の単体試験（`tests/test_sdp.c`）と、VM のループバック検証（`setup/mtl-loopback/run-receiver-loopback.sh`）で使う SDP です。`.gitignore` は `*.sdp` を除外しているため、試験用の SDP はこのディレクトリの直下にだけ置きます（サブディレクトリは除外されます）。
+受信部（`receiver/`）の単体試験（`tests/test_sdp.c`）と、VM のループバック検証（`setup/mtl-loopback/run-receiver-loopback.sh`（ステップ1a）、`run-receiver-1b-loopback.sh`（ステップ1b））で使う SDP です。`.gitignore` は `*.sdp` を除外しているため、試験用の SDP はこのディレクトリの直下にだけ置きます（サブディレクトリは除外されます）。
 
 **実機から持ち帰った生の SDP は置かないでください**（実アドレスを含むため）。
 
@@ -40,9 +40,9 @@
 | `ng-video-1080p5994.sdp` | 1080p59.94（帯域の上限超過、`IF-VID-05`） |
 | `ng-video-rgb.sdp` | RGB（`IF-VID-03`） |
 | `ng-video-pm-unknown.sdp` | 未知の PM（`IF-VID-06`） |
-| `ng-video-segmented.sdp` | PsF（segmented） |
+| `ng-video-segmented.sdp` | PsF（segmented、`OUT-23`） |
 | `ng-video-depth16.sdp` | depth=16 |
-| `ng-video-ab-mismatch.sdp` | A 系と B 系で PM が異なる |
+| `ng-video-ab-mismatch.sdp` | A 系と B 系で PM が異なる（`FR-VID-09`） |
 | `ng-video-jxsv.sdp` | ST 2110-22（JPEG XS、`IF-VID-04`） |
 | `ng-video-no-conn.sdp` | `c=` が無い |
 | `ng-video-ipv6.sdp` | IPv6 |
@@ -56,11 +56,20 @@
 
 `kernel:lo` で `127.0.0.1` へユニキャストで送る SDP です（パケットは NIC に出ません）。`a=group:DUP` で A 系／B 系を持ちますが、VM では A 系だけを使います（MTL の 2 ポートに同じ `kernel:lo` を指定できないため。SETUP.md 参照）。
 
+ステップ1b の 4 系統の検証では、映像の 4 本をそれぞれ系統1〜4 に割り当てます（宛先ポートは系統ごとに重ならない）。
+
+| ファイル | 内容 | ポート（A／B） | 1b での系統 |
+|---|---|---|---|
+| `lb-video-bpm-refclk55.sdp` | 1080i59.94 BPM、ドメイン55、`a=recvonly` | 20000／20100 | 1 |
+| `lb-video-gpm-refclk127.sdp` | 1080i59.94 GPM、ドメイン127（GM 全ゼロ） | 20200／20300 | 2 |
+| `lb-video-ch3-bpm-refclk0.sdp` | 1080i59.94 BPM、ドメイン0 | 20400／20500 | 3 |
+| `lb-video-ch4-gpm-refclk1.sdp` | 1080i59.94 GPM、ドメイン1、`a=recvonly` | 20600／20700 | 4 |
+
+音声:
+
 | ファイル | 内容 | ポート（A／B） |
 |---|---|---|
-| `lb-video-bpm-refclk55.sdp` | 1080i59.94 BPM、ドメイン55、`a=recvonly` | 20000／20100 |
-| `lb-video-gpm-refclk127.sdp` | 1080i59.94 GPM、ドメイン127（GM 全ゼロ） | 20200／20300 |
 | `lb-audio-ptime0125.sdp` | L24/48000/8、`ptime:0.125`、ドメイン55 | 30000／30100 |
 | `lb-audio-ptime012.sdp` | L24/48000/8、`ptime:0.12`、ドメイン127 | 30200／30300 |
-| `lb-audio-ptime1.sdp` | L24/48000/8、`ptime:1`、ドメイン55 | 30400／30500 |
+| `lb-audio-ptime1.sdp` | L24/48000/8、`ptime:1`、ドメイン55（1b の検証の既定） | 30400／30500 |
 | `lb-audio-ptime-mismatch.sdp` | 宛先は `lb-audio-ptime0125` と同じで `ptime:1` と記載（受信側に与え、実ストリームの 125µs を優先できるかを見る。`IF-AUD-04`） | 30000／30100 |

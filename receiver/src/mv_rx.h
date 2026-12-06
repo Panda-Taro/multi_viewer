@@ -1,7 +1,8 @@
 /*
- * mv_rx.h ― ST2110-20/-30 受信の中核（MultiViewer 受信部、ステップ1a）
+ * mv_rx.h ― ST2110-20/-30 受信の中核（MultiViewer 受信部、ステップ1a・1b）
  *
- * 映像 1 系統（st20p）＋音声 1 系統（st30p）を、MTL のパイプライン API で直接受信する（付録B）。
+ * 映像 4 系統（st20p、系統 1〜4 は固定。FR-VID-06）＋音声 1 系統（st30p）を、1 つの MTL
+ * インスタンスで直接受信する（付録B）。
  *   - 映像は interlaced=true でフィールド単位に受信する（付録F-5: 1 フィールド 2,592,000 バイト、
  *     linesize 4,800、540 ライン）。フィールドの高さは st_frame_data_height() から得る。
  *     st_frame.height は interlace でも 1080 を返すため、フィールドの高さには使わない
@@ -9,9 +10,16 @@
  *   - バックエンドは MTL のポート名で切り替える（kernel:<if>＝kernel socket（VM の検証用）、
  *     native_af_xdp:<if>／dpdk_af_xdp:<if>＝AF_XDP（本番、CON-HW-04）、PCI アドレス＝DPDK）
  *
- * 1a では IPC を持たない。フィールド 1 枚ごと・音声フレーム 1 つごとに内部コールバックを呼ぶ
- * （1b でここに合成部への受け渡しをつなぐ）。コールバックに渡したバッファは、戻った直後に
- * MTL へ返すため、保持したい場合はコールバックの中で複製すること。
+ * 系統ごとに独立している（FR-PTP-07 と同じ方針）。ある系統の SDP の拒否、セッション作成の失敗、
+ * 信号断は、他の系統の受信を止めない。系統ごとに有効／無効を切り替えられる（NMOS の
+ * activate／deactivate をつなぐ先。ステップ4）。
+ *
+ * 合成部への受け渡し（ステップ1b）: 受信したフィールドは共有メモリ（mv_ipc.h）へ 1 回だけ
+ * 複写して公開する。合成部は自分の時計でそこから最新を取りにくる（プル型）。
+ * 統計と状態は JSON ファイル（status_json）に現在値として公開する（ステップ4・5 が読む）。
+ *
+ * 内部コールバック（mv_field_cb／mv_audio_cb）は観察用（フィールドのログ・保存）。
+ * コールバックに渡したバッファは戻った直後に MTL へ返すため、保持したい場合は複製すること。
  */
 #ifndef MV_RX_H
 #define MV_RX_H
@@ -21,14 +29,18 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#include "mv_ipc.h"
 #include "mv_sdp.h"
 
 #define MV_PORT_NAME_LEN 64
 #define MV_PATH_LEN 256
+#define MV_VIDEO_CH_MAX MV_IPC_VIDEO_CHANNELS /* 映像の系統 1〜4 */
+#define MV_AUDIO_CH 0                         /* 音声を指す番号（API の ch 引数） */
+#define MV_REASON_LEN 512
 
-/* 受信状態（FR-GUI-11） */
+/* 受信状態（FR-GUI-11）。有効な系統についてだけ意味を持つ */
 enum mv_sig {
-  MV_SIG_DISABLED = 0, /* 無効（設定されていない） */
+  MV_SIG_DISABLED = 0, /* 判定なし（有効でない） */
   MV_SIG_WAITING,      /* 起動直後でまだ判定できない（最大 no_signal_ms） */
   MV_SIG_RECEIVING,    /* 有効・受信中 */
   MV_SIG_NO_SIGNAL,    /* 有効・信号なし（no_signal_ms の間、パケットが 1 つも来ない） */
@@ -37,7 +49,8 @@ enum mv_sig {
 
 /* フィールド 1 枚（progressive なら 1 フレーム） */
 struct mv_field {
-  uint64_t seq;               /* 受信部が数えた通し番号（0 から） */
+  int channel;                /* 系統番号 1〜4（FR-VID-06） */
+  uint64_t seq;               /* この系統で受信部が数えた通し番号（1 から。共有メモリの seq と同じ） */
   const void* data;           /* 画素。伝送形式のまま（1080i 10bit なら RFC4175 pgroup BE） */
   size_t data_size;           /* = linesize × field_lines（1080i 10bit なら 2,592,000） */
   size_t linesize;            /* 1 ラインのバイト長（1920 画素 10bit 4:2:2 なら 4,800） */
@@ -92,6 +105,25 @@ struct mv_rx_config {
   char lcores[128];
   double duration_s;       /* 指定秒数で終了（0 で無期限） */
   int mtl_log_level;       /* enum mtl_log_level の値 */
+
+  /* 合成部への受け渡し（ステップ1b、mv_ipc.h） */
+  bool ipc;                              /* 共有メモリへ公開する（既定 true） */
+  char ipc_prefix[MV_IPC_PREFIX_MAX + 1]; /* 共有メモリの名前の接頭辞（既定 "multiviewer"） */
+  unsigned ipc_mode;                     /* 作るときの権限（既定 0640。合成部を同じグループに） */
+  bool ipc_unlink;                       /* 終了時に共有メモリの名前を外す（検証用。既定 false） */
+  /* 状態と統計の公開（ステップ1b。ステップ4・5 が読む） */
+  char status_json[MV_PATH_LEN];         /* 現在値の JSON（"" で書かない） */
+  int status_interval_ms;                /* 定期の書き換え間隔（状態が変わったときは即時） */
+};
+
+/* 系統の入力（SDP と有効／無効）。main が SDP を読んで作る */
+struct mv_rx_source {
+  bool configured;              /* SDP が与えられた（false なら「未設定」） */
+  bool enabled;                 /* 有効（false なら「無効」） */
+  bool accepted;                /* SDP を受理した（false なら reason に理由） */
+  struct mv_stream st;          /* accepted のとき */
+  char sdp_path[MV_PATH_LEN];   /* 表示・ログ用 */
+  char reason[MV_REASON_LEN];
 };
 
 struct mv_rx;
@@ -101,16 +133,26 @@ struct mv_rx;
 int mv_rx_plan_legs(const struct mv_rx_config* cfg, const struct mv_stream* st, int* mask_out,
                     char* why, size_t whylen, char* note, size_t notelen);
 
-/* video／audio は NULL 可（その系統は無効）。cfg と stream は内部に複製する。
- * MTL を初期化し、セッションを作る。戻り値: 0=成功／-1=失敗（理由は stderr） */
-int mv_rx_create(const struct mv_rx_config* cfg, const struct mv_stream* video,
-                 const struct mv_stream* audio, struct mv_rx** out);
+/* MTL を初期化し、共有メモリ（映像 4＋音声 1）を作る。セッションはまだ作らない。
+ * 戻り値: 0=成功／-1=失敗（MTL の初期化・共有メモリの作成。理由は stderr） */
+int mv_rx_create(const struct mv_rx_config* cfg, struct mv_rx** out);
+/* 系統の入力を設定する（ch=1〜4 映像、ch=0 音声）。有効かつ受理済みならセッションを作る。
+ * 失敗はその系統だけの失敗として記録し（状態「受信開始の失敗」）、他の系統には影響しない。
+ * mv_rx_run の前、または mv_rx_run を動かしているスレッド（予定の処理）から呼ぶこと。
+ * 戻り値: 0=受信できる状態になった／1=未設定・無効・拒否／-1=セッションの作成に失敗 */
+int mv_rx_set_source(struct mv_rx* rx, int ch, const struct mv_rx_source* src);
+/* 有効／無効の切り替え（NMOS の activate／deactivate の接続点。呼べる場所は mv_rx_set_source と同じ） */
+int mv_rx_set_enabled(struct mv_rx* rx, int ch, bool on);
+/* 検証用の予定: 受信開始から at_s 秒で系統を有効／無効にする（最大 16 件） */
+int mv_rx_schedule(struct mv_rx* rx, double at_s, int ch, bool enable);
 void mv_rx_set_field_cb(struct mv_rx* rx, mv_field_cb cb, void* user);
 void mv_rx_set_audio_cb(struct mv_rx* rx, mv_audio_cb cb, void* user);
 /* 受信を始め、*stop が立つか duration_s が過ぎるまで戻らない */
 int mv_rx_run(struct mv_rx* rx, volatile sig_atomic_t* stop);
-/* 終了処理（統計の最終出力、summary の書き出し、MTL の解放） */
+/* 終了処理（統計の最終出力、summary の書き出し、MTL の解放、共有メモリを閉じる） */
 void mv_rx_destroy(struct mv_rx* rx);
+/* 全体の結果: 0=設定した系統はすべて受信を開始できた／2=拒否した SDP がある／3=失敗した系統がある */
+int mv_rx_result(const struct mv_rx* rx);
 
 const char* mv_sig_name(enum mv_sig s); /* 日本語 */
 const char* mv_sig_key(enum mv_sig s);  /* 英字（JSON・summary 用） */

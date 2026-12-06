@@ -12,7 +12,8 @@
 |---|---|
 | 0 | [ステップ0：環境検証](#ステップ0環境検証) |
 | 1a | [ステップ1a：受信部の中核（ST 2110 受信）](#ステップ1a受信部の中核st-2110-受信) |
-| 1b〜7 | 各ステップの完了時に追記します |
+| 1b | [ステップ1b：4 系統化と、合成部への受け渡し](#ステップ1b4-系統化と合成部への受け渡し) |
+| 2〜7 | 各ステップの完了時に追記します |
 
 ---
 
@@ -486,15 +487,15 @@ hugepages が元に戻らなかった場合の戻し方は、ステップ0 追�
 
 #### 結果を読む
 
-画面の最後（`report.txt` と同じ内容）に、確認1〜7 と追加項目の判定が出ます。各試験の詳細は `R1/judge.txt` 等にあります。
+画面の最後（`report.txt` と同じ内容）に、確認1〜7 と追加項目の判定が出ます。各試験の詳細は `R1/judge.txt` 等にあります。ステップ1b で受信部が 4 系統になったため、映像の値は系統1 のキー（`video1.*`）で読みます。
 
 | 判定に使う値（`R*/summary.txt`） | PASS の条件 |
 |---|---|
 | 映像のフィールド数・受信レート | 送信秒数 × 59.94 の 8 割以上、レートは 59.94 ±2% |
-| `video.field_lines_*`・`video.height_full_max` | 540 ライン（`st_frame_data_height()`）、`st_frame.height` は 1080（付録F-5） |
-| `video.data_size`・`video.linesize` | 2,592,000 バイト・4,800 バイト（付録F-5） |
-| `video.parity_errors`・`video.rtp_grid_errors` | 0（第1／第2が RTP 時刻と整合し、RTP 時刻が 1 フィールド周期に乗る） |
-| `video.incomplete` | フィールド数の 1% 以下 |
+| `video1.field_lines_*`・`video1.height_full_max` | 540 ライン（`st_frame_data_height()`）、`st_frame.height` は 1080（付録F-5） |
+| `video1.data_size`・`video1.linesize` | 2,592,000 バイト・4,800 バイト（付録F-5） |
+| `video1.parity_errors`・`video1.rtp_grid_errors` | 0（第1／第2が RTP 時刻と整合し、RTP 時刻が 1 フィールド周期に乗る） |
+| `video1.incomplete` | フィールド数の 1% 以下 |
 | `audio.rate_hz` | 48,000 ±1% |
 | `audio.ptime_us_used` | R1・R2・R4 は 125、R3 は 1000 |
 | `audio.peak_dbfs_ch1`／`ch2` | −6.02／−12.04 dBFS（±0.5）。送信は ch ごとに振幅を変えており、先頭 2ch を正しく取り出せているかを見る |
@@ -561,6 +562,160 @@ sudo rm -rf /opt/multiviewer-verify/receiver-loopback /opt/multiviewer-verify/lo
 
 ---
 
-## ステップ1b以降
+## ステップ1b：4 系統化と、合成部への受け渡し
 
-ステップ1b以降の検証手順は、各ステップの完了時に本書へ追記します。受け入れ基準（要件定義書 第9章）の検証は、すべて実機で人が行います。
+### 目的
+
+受信部（`mv-receiver`）が映像 4 系統＋音声 1 系統を同時に受信し、受信したフィールドを共有メモリで合成部へ渡せることを確かめます。合成部（ステップ2）の代わりに、合成部と同じ読み方をする検証用の受け側（`mv-ipc-consumer`）で読みます。共有メモリの取り決めと状態 JSON の形式は [receiver/README.md](receiver/README.md) を参照してください。
+
+| 確認 | 内容 | 関係する要件 | 実施する場所 |
+|---|---|---|---|
+| 1 | 4 系統＋音声を受信し、系統番号が設定・ログ・統計・共有メモリで一致する | `FR-VID-01`、`FR-VID-06` | VM（性能の許す系統数で） |
+| 2 | 1 系統の送信を止めても、他の系統は受信を続ける | `FR-VID-03`、`FR-PTP-07`（同じ方針） | VM |
+| 3 | 止めた系統を、受け側が最後の到着から約 200ms で「保持不可」（黒＋「信号なし」）と判断する | `FR-CMP-12`、`AC-CMP-08` | VM |
+| 4 | 同じ操作で、受信部の状態表示が約 1 秒で「信号なし」になる（3 とは独立） | `FR-GUI-11`、`AC-CMP-08` | VM |
+| 5 | 不正な SDP が 1 つあっても、他の系統は起動する | `FR-VID-03` | VM |
+| 6 | 受け側で、系統ごとに `second_field` が交互になり、`rtp_timestamp` が単調に増える | `FR-CMP-08` | VM |
+| 性能 | VM で何系統まで成立するか、何で頭打ちになるか | （記録） | VM |
+| — | 4 系統それぞれの ST 2022-7（2 ポート） | `FR-VID-02` | **実機のみ**（ステップ1a の確認5 と同じ理由） |
+
+### VM での確認（ループバック）
+
+#### 方式
+
+- ステップ1a と同じく、MTL の **kernel socket バックエンド**で `lo`（`kernel:lo`）を使い、`127.0.0.1` へユニキャストで送ります。**パケットは NIC に出ません**。VM では A 系だけを使います
+- 送信プログラム（`mtl-st2110-tx`）は最大 4 系統の映像を送れるようにしました（`--video-sdp 2:FILE` のように系統番号つき）。各ラインの先頭に通し番号・ライン番号・第1／第2の別に加えて **系統番号** を書きます。受け側はこれを読み、送信側の系統 N が共有メモリの系統 N に届いたことを画素で確かめます
+- 系統ごとの試験用 SDP（宛先ポートは重ならない）: 系統1＝`lb-video-bpm-refclk55.sdp`（20000）、系統2＝`lb-video-gpm-refclk127.sdp`（20200）、系統3＝`lb-video-ch3-bpm-refclk0.sdp`（20400）、系統4＝`lb-video-ch4-gpm-refclk1.sdp`（20600）。音声は `lb-audio-ptime1.sdp`
+- 各試験は、受信部を起動 → 受け側を起動 → 送信を 20 秒 → 受け側を送信終了の 2 秒前に止める → 送信終了 → 4 秒待って受信部を止める、の順です
+
+| 試験 | 内容 | 主に見る確認 |
+|---|---|---|
+| P1・P2・P4 | 映像 1 → 2 → 4 系統＋音声。受信部・送信・受け側の CPU と、系統ごとのレート・欠け・損失を記録する | 性能、1、6 |
+| F | P で成立した最大の系統数（2 未満なら 2）で受信し、送信開始から 8 秒で系統2 の送信だけを止める（送信側のセッションを解放） | 2、3、4 |
+| B | 系統1・2 は正しい SDP、系統3 は対応範囲外（`ng-video-rgb.sdp`）、系統4 は存在しないファイルで起動。送信は系統1・2 と音声 | 5 |
+
+**4 系統が VM の性能で成立しなくても、実装の誤りではありません。** kernel socket はパケットごとにシステムコールを使うため、1080i59.94 の 1 系統（約 1.24Gbps、毎秒 約 13 万パケット）でも CPU を多く使います。性能の頭打ちは P の記録から読み取り、実装を VM に合わせて変えることはしません。本番は AF_XDP（`CON-HW-04`）です。
+
+#### 安全上の配慮
+
+ステップ1a と同じです（ネットワーク設定を変更しない、MTL の初期化前に `vdev_netvsc` の安全確認を必ず通す、hugepages は一時確保だけで終了時に戻す、`nice -n 10` と時間の上限、再起動・サービス停止・パッケージ操作をしない、`/opt/multiviewer/` を作らない、lcore を指定しない）。加えて:
+
+- 受信部は試験中だけ `/dev/shm` に `mv-verify-video1`〜`4`・`mv-verify-audio`（合計 約 84MiB）を作り、終了時に消します（`--ipc-unlink`）。スクリプトの終了時にも、この 5 つの名前だけを消します。共有メモリの単体試験は `/dev/shm/mvtest-<pid>-*` を作り、終了時に消します。`/dev/shm` は tmpfs（メモリ上。再起動で消える）で、永続設定ではありません
+- ビルド物と記録はすべて `/opt/multiviewer-verify/` の下に置き、リポジトリには書きません
+
+#### 前提条件
+
+| 項目 | 要件 |
+|---|---|
+| 環境検証 | `verify-environment.sh` のソフトウェア判定が PASS していること |
+| 権限 | root（`sudo`） |
+| メモリ | hugepages として一時的に 2GiB（足りなければ 1GiB）を確保し、さらに OS 用に 768MiB を残せること。`/dev/shm` に 200MiB 以上の空き |
+| CPU | 4 コア以上を推奨。系統数を増やすほど受信部・送信の CPU が増えます（性能の記録の対象） |
+| その他 | `python3` があれば状態 JSON を詳しく確かめます（無ければ grep で簡易に確かめます） |
+
+#### 実行する
+
+リポジトリの最上位で実行します。
+
+```bash
+# ビルド・単体試験・安全確認だけを先に行う場合（hugepages も MTL も触らない）
+sudo PREFLIGHT_ONLY=1 bash setup/mtl-loopback/run-receiver-1b-loopback.sh
+
+# 本番の実行（P1・P2・P4・F・B の 5 試験で 4〜6 分ほど）
+sudo bash setup/mtl-loopback/run-receiver-1b-loopback.sh
+```
+
+次の環境変数で動作を変えられます（通常は指定不要です）。
+
+| 変数 | 既定値 | 意味 |
+|---|---|---|
+| `STAGES` | `1 2 4` | P で試す映像の系統数（例 `STAGES="1 2 3 4"`） |
+| `SCENARIOS` | `P F B` | 実行する試験 |
+| `FAULT_N` | `auto` | F で使う系統数（`auto` は P で成立した最大。2 未満なら 2） |
+| `STOP_CH`／`STOP_AT` | 2／8 | F で止める系統と時刻（送信開始からの秒） |
+| `RUN_S` | 20 | 各試験で送信する秒数（`STOP_AT`＋6 以上） |
+| `SETTLE_S` | 4 | 送信を止めてから受信部を止めるまでの秒数 |
+| `AUDIO_SDP_NAME` | `lb-audio-ptime1.sdp` | 音声の SDP（例 `lb-audio-ptime0125.sdp`） |
+| `HUGEPAGES_2M`／`MEM_RESERVE_MB` | 1024／768 | ステップ1a と同じ |
+| `PREFLIGHT_ONLY` | 0 | 1 にするとビルド・単体試験・安全確認までで終了する |
+
+#### 結果を読む
+
+画面の最後（`report.txt` と同じ内容）に、確認1〜6 の判定と性能の記録が出ます。各試験の詳細は `P1/judge.txt`、`F/judge.txt`、`B/judge.txt` 等にあります。
+
+| 確認 | 判定に使う値 | PASS の条件 |
+|---|---|---|
+| 1 | `P<n>/channels.txt`（受信部の `summary.txt`・`receiver.log`・`stats.jsonl`・`status-running.json`、受け側の `consumer.txt`、送信の `tx.log`） | 系統 N について、設定した SDP・宛先ポート、ログの「映像 系統N: 受信を有効化（SDP 名、…）」、summary の `videoN.*`、stats.jsonl の `"channel":N`、状態 JSON の `video[N-1]`（`channel`＝N、`ipc.object`＝`/mv-verify-videoN`）、共有メモリのヘッダとスロットの系統番号、送信側が画素に書いた系統番号がすべて一致 |
+| 2 | `F/consumer.txt` の止めていない系統、`F/summary.txt` | 受け側で「保持不可」が 0 回、最後のタイルが `picture`、到着レート 59.94 ±2%。受信部でもフィールド数・レート・欠けが P と同じ基準 |
+| 3 | `F/consumer.txt` の `ch2.stale_events`・`ch2.stale_delay_ms_last`・`ch2.tile_final` | 1 回、最後の到着から 200〜250ms で判断（受け側は 59.94Hz で動くため、200ms を超えた最初の周期＝最大 約 217ms で判断するのが正常）、最後のタイルが `nosignal` |
+| 4 | `F/consumer.txt` の `ch2.sig_nosignal_delay_ms_last`、`F/summary.txt` の `video2.no_signal_delay_ms`、`F/status-after-stop.json` | 受信部の状態表示が最後の到着から 900〜1600ms で「信号なし」、3 より後。止めた 2.5 秒後の状態 JSON で系統2 が `no_signal`、他が `receiving` |
+| 5 | `B/summary.txt`、`B/consumer.txt`、`B/status-running.json`、`B/receiver.log` | 受信部が起動し、系統1・2 と音声が受信。系統3・4 は `config_state=rejected` と理由、受け側のタイルも `rejected`。受信部の終了コードは 2（拒否した SDP がある） |
+| 6 | P の最大の段の `consumer.txt` の `chN.parity_errors`・`chN.rtp_backwards`・`chN.rtp_grid_errors` | すべて 0 |
+| 性能 | 各段の `judge.txt`、`cpu.txt`、`summary.txt` | 系統ごとに受信レート 59.94 ±2%、欠けたフィールドが 1% 以下、並びの乱れなし、受け側でも同様。成立した最大の系統数を記録する |
+
+**性能の頭打ちの読み方。** 段が FAIL のとき、`judge.txt` の次の値を見ます。
+
+| 値 | 意味 |
+|---|---|
+| 全体の使用率（`cpu.system_busy_pct`）が 90% 前後 | CPU の飽和。受信部・送信の CPU（1 CPU＝100%）のどちらが多いかも見る |
+| 受信部の「パケット損失」（`videoN.mtl.a.lost`）が増える | kernel socket の受信が間に合わずパケットを落としている（受信側の CPU 不足） |
+| 送信の `tx.videoN.frames_sent` が 送信秒数 × 59.94 に届かない | 送信側が間に合っていない（受信部の問題ではない） |
+| 受信部の「MTL の取り出し失敗」（`videoN.mtl.slot_get_frame_fail`）が増える | 受信スレッドがフィールドを取り出すのが遅れている |
+| 受け側の「取り出しが間に合わず読めず」（`chN.seq_gaps`）、周期の遅れ（`consumer.tick_late_max_ms`） | 受け側の CPU 不足（受信部の問題ではない） |
+| 複写の時間（`videoN.ipc.copy_ms_avg／max`） | 共有メモリへの 1 回の複写の重さ（1 フィールド 2.6MB） |
+
+`receiver.log` には受信部の出力（系統の一覧、出来事、5 秒ごとの系統別の統計）、`consumer-events.txt` には受け側が見たタイルの判断と状態表示の変化が時刻つきで残ります。経路差・採用割合は、VM では 1 系統の受信のため「取得不可」が正常です。
+
+終了コードは、0＝確認1〜6 と単体試験がすべて PASS、1＝FAIL あり、3＝準備の失敗または安全確認で中止 です。性能で 4 系統が成立しないことは FAIL に数えません。
+
+#### 報告する
+
+結果は `/opt/multiviewer-verify/logs/receiver-1b-YYYYMMDD-HHMMSS/` に保存されます。このディレクトリをまとめて共有してください。
+
+| ファイル | 内容 |
+|---|---|
+| `report.txt` | 判定のまとめと性能の記録（画面に表示されたもの） |
+| `test_sdp.txt`、`test_ipc.txt` | 単体試験の結果 |
+| `check-sdp-4ch.txt` | 4 系統＋音声の SDP の解釈と系統の一覧 |
+| `P1/`、`P2/`、`P4/`、`F/`、`B/` | 各試験の `receiver.log`・`tx.log`・`consumer.log`・`consumer-events.txt`・`summary.txt`・`consumer.txt`・`status.json`（最後）・`status-running.json`・`stats.jsonl`・`fields.csv`・`consumer-fields.csv`・`cpu.txt`・`judge.txt`・`command-*.txt`（F は `status-after-stop.json`、P の最大の段は `channels.txt`） |
+| `preflight-*.txt`、`env.txt`、`build.log` | 安全確認の結果、実行環境、ビルドのログ |
+
+```bash
+sudo tar -czf ~/receiver-1b-logs.tar.gz -C /opt/multiviewer-verify/logs "$(sudo ls -t /opt/multiviewer-verify/logs | grep '^receiver-1b-' | head -n1)"
+sudo chown "$USER" ~/receiver-1b-logs.tar.gz
+```
+
+#### 後片付け（ステップ1b の VM 確認の分）
+
+```bash
+sudo rm -rf /opt/multiviewer-verify/receiver-1b /opt/multiviewer-verify/logs/receiver-1b-*
+ls /dev/shm | grep '^mv-verify-\|^mvtest-'   # 何も出なければ共有メモリは残っていない
+```
+
+### 実機での確認（4 系統の ST 2022-7、本番の性能）
+
+対象機（2 ポートの 10G NIC）に、`a=group:DUP` を持つ実機の Sender を 4 系統ぶん接続して行います。ハードウェア判定（ステップ0）とステップ1a の実機での確認が済んでいることが前提です。`mv-receiver` と `mv-ipc-consumer` は、対象機で `sudo PREFLIGHT_ONLY=1 bash setup/mtl-loopback/run-receiver-1b-loopback.sh` を実行すると `/opt/multiviewer-verify/receiver-1b/` にビルドされます。hugepages はステップ1a の実機での確認と同じく一時的に確保してください。
+
+1. 4 本の SDP を `mv-receiver --check-sdp --video1-sdp … --video4-sdp …` で確かめ、系統の一覧に番号どおりに出ることを確認します
+2. 2 ポートで受信を始め、別の端末で受け側を動かします
+
+   ```bash
+   sudo mv-receiver --video1-sdp cam1.sdp --video2-sdp cam2.sdp --video3-sdp cam3.sdp --video4-sdp cam4.sdp \
+        --audio-sdp audio.sdp --port-a native_af_xdp:<A系のIF> --port-b native_af_xdp:<B系のIF> \
+        --ipc-prefix mv-verify --ipc-unlink --status-json status.json \
+        --stats-interval 1 --stats-json stats.jsonl --summary summary.txt
+   sudo mv-ipc-consumer --prefix mv-verify --summary consumer.txt --events consumer-events.txt   # Ctrl+C で止める
+   ```
+3. 4 系統すべてが「受信中」、受け側の各系統の到着レートが 59.94、並びの乱れが 0 であることを確かめます（実機の Sender は画素に系統番号を書かないため、`tag_*` は数えられません。系統番号は Sender ごとに 1 本ずつ止めて、止めた系統の番号だけが変わることで確かめます）
+4. 1 系統ずつ A 系のケーブルを抜き、その系統が B 系だけで受信を続けること（ステップ1a の確認5 と同じ基準）、他の系統に影響しないことを確かめます
+5. 1 つの Sender を止め（または両系を抜き）、受け側の `consumer-events.txt` で約 200ms 後に「保持不可」、約 1 秒後に受信部の状態表示が「信号なし」になることを確かめます（確認3・4 の実機版）
+6. CPU の使用率（`top -H` 等）と、系統ごとの損失・欠け・複写の時間を記録します
+
+結果（標準出力、`status.json`、`stats.jsonl`、`summary.txt`、`consumer.txt`、`consumer-events.txt`）を共有してください。
+
+
+---
+
+## ステップ2以降
+
+ステップ2以降の検証手順は、各ステップの完了時に本書へ追記します。受け入れ基準（要件定義書 第9章）の検証は、すべて実機で人が行います。

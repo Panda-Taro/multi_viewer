@@ -4,6 +4,10 @@
 #
 # MultiViewer ステップ1a ― 受信部（receiver/ の mv-receiver）の検証（VM のループバック、検証専用）
 #
+# ステップ1b で受信部は映像 4 系統になった。本スクリプトは系統1 だけを使う 1a の確認項目を
+# そのまま確かめる（summary のキーは video1.*）。4 系統と共有メモリの確認は
+# run-receiver-1b-loopback.sh で行う。
+#
 # 実行方法（リポジトリの最上位で）:
 #   sudo bash setup/mtl-loopback/run-receiver-loopback.sh
 #
@@ -30,6 +34,7 @@
 #   - ネットワーク設定の変更（ip・tc・netplan・ethtool・sysctl net.* を使わない）
 #   - 再起動、既存サービスの停止・無効化、パッケージの導入・削除
 #   - 永続設定の書き込み、/opt/multiviewer/ の作成、リポジトリへの書き込み
+#   受信部は試験中だけ /dev/shm に mv-verify-video1〜4・mv-verify-audio を作り、終了時に消す。
 #
 # VM では確認5（A系停止時の 2 ポート受信の継続）は実施できない。MTL はセッションの 2 ポートを
 # ポート名で対応付けるため（lib/src/mt_util.c mt_build_port_map）、同じ kernel:lo を P と R に
@@ -94,6 +99,9 @@ cleanup() {
         kill -KILL "$RX_PID" 2>/dev/null
     fi
     RX_PID=""
+    # 受信部が強制終了した場合に備え、検証用の共有メモリを消す（この名前だけ）
+    rm -f /dev/shm/mv-verify-video1 /dev/shm/mv-verify-video2 /dev/shm/mv-verify-video3 \
+        /dev/shm/mv-verify-video4 /dev/shm/mv-verify-audio
     if [ "$HP_CHANGED" -eq 1 ] && [ -n "$HP_ORIG" ]; then
         if echo "$HP_ORIG" >"$HP_NR" 2>/dev/null; then
             say "hugepages（2MiB）を元の値 ${HP_ORIG} に戻しました（現在 $(cat "$HP_NR" 2>/dev/null)）。"
@@ -314,22 +322,22 @@ fi
 # 映像・音声の判定。結果を SC_V／SC_A（PASS|FAIL）と SC_NOTE に入れる
 judge_video() { # $1=summary $2=出力先
     local s="$1" fails=() exp fields rate
-    exp=$(kv video.expected_rate "$s")
-    fields=$(kv video.fields "$s")
-    rate=$(kv video.rate_fps "$s")
+    exp=$(kv video1.expected_rate "$s")
+    fields=$(kv video1.fields "$s")
+    rate=$(kv video1.rate_fps "$s")
     num_ok "$fields" ">= ${RUN_S} * ${exp:-0} * 0.8" || fails+=("フィールド数 ${fields:-なし}（期待 ${RUN_S} 秒 × ${exp} の 8 割以上）")
     num_ok "$rate" ">= ${exp:-0} * 0.98 && x <= ${exp:-0} * 1.02" || fails+=("受信レート ${rate:-なし}/s（期待 ${exp} ±2%）")
-    [ "$(kv video.field_lines_min "$s")" = 540 ] && [ "$(kv video.field_lines_max "$s")" = 540 ] ||
-        fails+=("フィールドのライン数 $(kv video.field_lines_min "$s")〜$(kv video.field_lines_max "$s")（期待 540）")
-    [ "$(kv video.height_full_max "$s")" = 1080 ] || fails+=("st_frame.height $(kv video.height_full_max "$s")（期待 1080）")
-    [ "$(kv video.data_size "$s")" = 2592000 ] && [ "$(kv video.linesize "$s")" = 4800 ] ||
-        fails+=("data_size $(kv video.data_size "$s")／linesize $(kv video.linesize "$s")（期待 2592000／4800、付録F-5）")
-    [ "$(kv video.parity_errors "$s")" = 0 ] || fails+=("第1／第2の並びの乱れ $(kv video.parity_errors "$s") 件")
-    [ "$(kv video.rtp_grid_errors "$s")" = 0 ] || fails+=("rtp_timestamp の周期外れ $(kv video.rtp_grid_errors "$s") 件")
-    num_ok "$(kv video.incomplete "$s")" "<= ${fields:-0} * 0.01" || fails+=("欠けたフィールド $(kv video.incomplete "$s") 件（1% 超）")
+    [ "$(kv video1.field_lines_min "$s")" = 540 ] && [ "$(kv video1.field_lines_max "$s")" = 540 ] ||
+        fails+=("フィールドのライン数 $(kv video1.field_lines_min "$s")〜$(kv video1.field_lines_max "$s")（期待 540）")
+    [ "$(kv video1.height_full_max "$s")" = 1080 ] || fails+=("st_frame.height $(kv video1.height_full_max "$s")（期待 1080）")
+    [ "$(kv video1.data_size "$s")" = 2592000 ] && [ "$(kv video1.linesize "$s")" = 4800 ] ||
+        fails+=("data_size $(kv video1.data_size "$s")／linesize $(kv video1.linesize "$s")（期待 2592000／4800、付録F-5）")
+    [ "$(kv video1.parity_errors "$s")" = 0 ] || fails+=("第1／第2の並びの乱れ $(kv video1.parity_errors "$s") 件")
+    [ "$(kv video1.rtp_grid_errors "$s")" = 0 ] || fails+=("rtp_timestamp の周期外れ $(kv video1.rtp_grid_errors "$s") 件")
+    num_ok "$(kv video1.incomplete "$s")" "<= ${fields:-0} * 0.01" || fails+=("欠けたフィールド $(kv video1.incomplete "$s") 件（1% 超）")
     [ ${#fails[@]} -eq 0 ] && SC_V=PASS || SC_V=FAIL
     {
-        echo "  映像: ${SC_V}  フィールド ${fields:-?}（第1 $(kv video.fields_first "$s")／第2 $(kv video.fields_second "$s")）、${rate:-?}/s、ライン $(kv video.field_lines_max "$s")、height $(kv video.height_full_max "$s")、欠け $(kv video.incomplete "$s")、並びの乱れ $(kv video.parity_errors "$s")、周期外れ $(kv video.rtp_grid_errors "$s")、飛び $(kv video.rtp_skipped_fields "$s")"
+        echo "  映像: ${SC_V}  フィールド ${fields:-?}（第1 $(kv video1.fields_first "$s")／第2 $(kv video1.fields_second "$s")）、${rate:-?}/s、ライン $(kv video1.field_lines_max "$s")、height $(kv video1.height_full_max "$s")、欠け $(kv video1.incomplete "$s")、並びの乱れ $(kv video1.parity_errors "$s")、周期外れ $(kv video1.rtp_grid_errors "$s")、飛び $(kv video1.rtp_skipped_fields "$s")"
         for x in "${fails[@]}"; do echo "    FAIL: $x"; done
     } | tee -a "$2"
 }
@@ -358,7 +366,7 @@ judge_audio() { # $1=summary $2=出力先 $3=期待 ptime（µs） $4=作り直�
         for x in "${fails[@]}"; do echo "    FAIL: $x"; done
     } | tee -a "$2"
 }
-judge_nosig() { # $1=summary $2=video|audio $3=出力先
+judge_nosig() { # $1=summary $2=video1|audio（summary のキーの接頭辞。ステップ1b で映像は系統番号つき）$3=出力先
     local s="$1" k="$2" ev dl st
     ev=$(kv "${k}.no_signal_events" "$s")
     dl=$(kv "${k}.no_signal_delay_ms" "$s")
@@ -382,7 +390,9 @@ run_scenario() {
     if [ "$ra" != - ]; then SC_A=FAIL; SC_NA=FAIL; fi
     hr
     say "${name}: 受信 映像=$(basename "$rv") 音声=$(basename "$ra") ／ 送信 映像=$(basename "$tv") 音声=$(basename "$ta")"
-    rargs=(--port-a kernel:lo --stats-interval 5 --stats-json "${d}/stats.jsonl" --summary "${d}/summary.txt")
+    # 共有メモリ（ステップ1b）は検証用の名前で作り、終了時に消す（/dev/shm に残さない）
+    rargs=(--port-a kernel:lo --stats-interval 5 --stats-json "${d}/stats.jsonl" --summary "${d}/summary.txt"
+           --ipc-prefix mv-verify --ipc-unlink)
     [ "$rv" != - ] && rargs+=(--video-sdp "$rv" --field-log "${d}/fields.csv")
     [ "$ra" != - ] && rargs+=(--audio-sdp "$ra")
     [ "$dump" = 1 ] && rargs+=(--dump-dir "${d}/dump" --dump-fields 2)
@@ -414,7 +424,7 @@ run_scenario() {
         exec timeout -k 10 $(( RUN_S + 120 )) nice -n 10 "$TX_BIN" "${targs[@]}"
     ) >"${d}/tx.log" 2>&1
     tx_rc=$?
-    say "  送信の終了コード: ${tx_rc}（$(grep -E '^tx\.(video\.fields|audio\.frames)=' "${d}/tx.log" | tr '\n' ' ')）"
+    say "  送信の終了コード: ${tx_rc}（$(grep -E '^tx\.(video[0-9]\.fields|audio\.frames)=' "${d}/tx.log" | tr '\n' ' ')）"
     say "  送信を止めました。${SETTLE_S} 秒待ってから受信部を止めます（信号なしの判定を見るため）。"
     sleep "$SETTLE_S"
     cleanup_rx
@@ -437,7 +447,7 @@ run_scenario() {
     fi
     if [ "$rv" != - ]; then
         judge_video "$s" "${d}/judge.txt"; [ "$SC_V" = PASS ] || ok=0
-        judge_nosig "$s" video "${d}/judge.txt"; SC_NV=$SC_N; [ "$SC_N" = PASS ] || ok=0
+        judge_nosig "$s" video1 "${d}/judge.txt"; SC_NV=$SC_N; [ "$SC_N" = PASS ] || ok=0
     fi
     if [ "$ra" != - ]; then
         judge_audio "$s" "${d}/judge.txt" "$exp_pt" "$exp_fb"; [ "$SC_A" = PASS ] || ok=0

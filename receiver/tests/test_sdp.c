@@ -250,6 +250,17 @@ static void test_loopback(void) {
   CHECK(r->st.video.pm == MV_PM_BPM && !strcmp(r->st.direction, "recvonly"), "lb BPM の PM／recvonly");
   r = load("lb-video-gpm-refclk127.sdp", MV_MEDIA_VIDEO, true);
   CHECK(r->ret == 0 && r->st.video.pm == MV_PM_GPM && r->st.leg[0].udp_port == 20200, "lb GPM");
+  /* ステップ1b: 系統3・4 用（系統ごとに宛先ポートが重ならないこと） */
+  r = load("lb-video-ch3-bpm-refclk0.sdp", MV_MEDIA_VIDEO, true);
+  CHECK(r->ret == 0 && r->st.video.pm == MV_PM_BPM && r->st.n_legs == 2 && r->st.leg[0].udp_port == 20400 &&
+            r->st.leg[1].udp_port == 20500 && r->st.video.field_height == 540,
+        "lb 系統3（BPM、20400／20500）");
+  if (r->ret) dump_verdict(r);
+  r = load("lb-video-ch4-gpm-refclk1.sdp", MV_MEDIA_VIDEO, true);
+  CHECK(r->ret == 0 && r->st.video.pm == MV_PM_GPM && r->st.n_legs == 2 && r->st.leg[0].udp_port == 20600 &&
+            r->st.leg[1].udp_port == 20700 && !strcmp(r->st.direction, "recvonly"),
+        "lb 系統4（GPM、20600／20700、recvonly）");
+  if (r->ret) dump_verdict(r);
   static const struct {
     const char* f;
     unsigned port, us;

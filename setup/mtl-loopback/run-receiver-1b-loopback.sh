@@ -1,0 +1,909 @@
+#!/usr/bin/env bash
+# =============================================================================
+# run-receiver-1b-loopback.sh
+#
+# MultiViewer ステップ1b ― 受信部の 4 系統化と、合成部への受け渡し（共有メモリ）の検証
+# （VM のループバック、検証専用）
+#
+# 実行方法（リポジトリの最上位で）:
+#   sudo bash setup/mtl-loopback/run-receiver-1b-loopback.sh
+#
+# 前提: setup/verify-environment.sh で MTL を /opt/multiviewer-verify/prefix に導入済みであること。
+#       ステップ1a の検証（run-receiver-loopback.sh）と同じ仕組みで動く。
+#
+# このスクリプトがやること:
+#   1) 前提の確認（root、導入済みの MTL、lo の状態、/dev/shm の空き。すべて読み取りのみ）
+#   2) ビルド: 受信部（mv-receiver）、検証用の受け側（mv-ipc-consumer）、単体試験（test_sdp、
+#      test_ipc）、送信プログラム（mtl-st2110-tx）を /opt/multiviewer-verify/receiver-1b/ に作る
+#   3) 単体試験（MTL 不要）: SDP の解釈、共有メモリの取り決め（seqlock、epoch、状態の受け渡し）
+#   4) 安全確認（--preflight）: Hyper-V の vdev_netvsc が SSH の NIC に触れないことを確かめる（付録F-4）
+#   5) hugepages（2MiB）の一時確保（永続設定には書かない。終了時に元の値へ戻す）
+#   6) 試験
+#        P  段階的な性能確認: 映像 1 → 2 → 4 系統（＋音声 1 系統）。受信部・受け側・送信の CPU と、
+#           系統ごとのレート・欠け・損失を記録し、何系統まで成立するかと、何で頭打ちになるかを残す
+#        F  1 系統の送信だけを止める（既定: 系統2 を 8 秒で）。他の系統が受信を続けること（確認2）、
+#           受け側が約 200ms で「保持不可」と判断すること（確認3、FR-CMP-12）、受信部の状態表示が
+#           約 1 秒で「信号なし」になること（確認4、FR-GUI-11）を、同じ操作で見る
+#        B  不正な SDP を混ぜて起動する（系統3＝RGB、系統4＝存在しないファイル）。系統1・2 と
+#           音声は受信を始めること（確認5）
+#   7) 判定のまとめ（report.txt）。確認1（系統番号の一貫性）と確認6（第1／第2の交互、
+#      rtp_timestamp の単調増加）は P の結果から判定する
+#
+# このスクリプトがやらないこと:
+#   - ネットワーク設定の変更（ip・tc・netplan・ethtool・sysctl net.* を使わない）
+#   - 再起動、既存サービスの停止・無効化、パッケージの導入・削除
+#   - 永続設定の書き込み、/opt/multiviewer/ の作成、リポジトリへの書き込み
+#   受信部は試験中だけ /dev/shm に mv-verify-video1〜4・mv-verify-audio（合計 約 84MB）を作り、
+#   終了時に消す（--ipc-unlink）。単体試験は /dev/shm に mvtest-<pid>-* を作り、終了時に消す。
+#   /dev/shm は tmpfs（メモリ上。再起動で消える）であり、永続設定ではない。
+#
+# VM では ST2022-7（2 ポート）の確認はしない（ステップ1a と同じ理由。実機で行う）。
+#
+# 環境変数（省略可）:
+#   HUGEPAGES_2M   確保する 2MiB ページ数の目標（既定 1024 = 2GiB。足りなければ 512 まで下げる）
+#   MEM_RESERVE_MB hugepages に回さず OS 用に残すメモリ（既定 768）
+#   RUN_S          各試験で送信する秒数（既定 20。STOP_AT + 6 以上）
+#   SETTLE_S       送信を止めてから受信部を止めるまでの秒数（既定 4）
+#   STAGES         P で試す映像の系統数（既定 "1 2 4"）
+#   SCENARIOS      実行する試験（既定 "P F B"）
+#   FAULT_N        F で使う映像の系統数（既定 auto: P で成立した最大の系統数。2 未満なら 2）
+#   STOP_CH        F で止める系統（既定 2）
+#   STOP_AT        F で止める時刻（送信開始からの秒。既定 8）
+#   AUDIO_SDP_NAME 音声の SDP（既定 lb-audio-ptime1.sdp）
+#   PREFLIGHT_ONLY 1 にすると、ビルド・単体試験・安全確認までで終了する（hugepages も MTL も触らない）
+#
+# 終了コード: 0=判定がすべて PASS / 1=FAIL あり / 3=準備失敗・安全確認で中止
+#   性能（P）で 4 系統が成立しないことは FAIL に数えない（VM の性能の記録として残す）
+# =============================================================================
+set -u
+set -o pipefail
+
+VERIFY_ROOT="/opt/multiviewer-verify"
+PREFIX="${VERIFY_ROOT}/prefix"
+WORK_DIR="${VERIFY_ROOT}/receiver-1b"
+TS="$(date +%Y%m%d-%H%M%S)"
+OUT="${VERIFY_ROOT}/logs/receiver-1b-${TS}"
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+REPO_DIR="$(cd "${SCRIPT_DIR}/../.." && pwd)"
+RX_DIR="${REPO_DIR}/receiver"
+SAMPLES="${RX_DIR}/tests/samples"
+TX_SRC="${SCRIPT_DIR}/mtl-st2110-tx.c"
+RX_BIN="${WORK_DIR}/mv-receiver"
+CON_BIN="${WORK_DIR}/mv-ipc-consumer"
+TEST_SDP_BIN="${WORK_DIR}/test_sdp"
+TEST_IPC_BIN="${WORK_DIR}/test_ipc"
+TX_BIN="${WORK_DIR}/mtl-st2110-tx"
+
+HUGEPAGES_2M="${HUGEPAGES_2M:-1024}"
+HUGEPAGES_MIN=512
+MEM_RESERVE_MB="${MEM_RESERVE_MB:-768}"
+RUN_S="${RUN_S:-20}"
+SETTLE_S="${SETTLE_S:-4}"
+STAGES="${STAGES:-1 2 4}"
+SCENARIOS="${SCENARIOS:-P F B}"
+FAULT_N="${FAULT_N:-auto}"
+STOP_CH="${STOP_CH:-2}"
+STOP_AT="${STOP_AT:-8}"
+AUDIO_SDP_NAME="${AUDIO_SDP_NAME:-lb-audio-ptime1.sdp}"
+PREFLIGHT_ONLY="${PREFLIGHT_ONLY:-0}"
+
+IPC_PREFIX="mv-verify"
+SHM_NAMES=("${IPC_PREFIX}-video1" "${IPC_PREFIX}-video2" "${IPC_PREFIX}-video3" "${IPC_PREFIX}-video4" "${IPC_PREFIX}-audio")
+HOLD_MS=200
+
+# 系統ごとの試験用 SDP（番号は固定。FR-VID-06）と A系の宛先ポート
+declare -A VSDP VPORT
+VSDP[1]="lb-video-bpm-refclk55.sdp";    VPORT[1]=20000
+VSDP[2]="lb-video-gpm-refclk127.sdp";   VPORT[2]=20200
+VSDP[3]="lb-video-ch3-bpm-refclk0.sdp"; VPORT[3]=20400
+VSDP[4]="lb-video-ch4-gpm-refclk1.sdp"; VPORT[4]=20600
+AUDIO_SDP="${SAMPLES}/${AUDIO_SDP_NAME}"
+
+HP_DIR="/sys/kernel/mm/hugepages/hugepages-2048kB"
+HP_NR="${HP_DIR}/nr_hugepages"
+HP_ORIG=""
+HP_CHANGED=0
+RX_PID=""
+TX_PID=""
+CON_PID=""
+
+say() { printf '%s\n' "$*"; }
+hr() { say "-----------------------------------------------------------------------------"; }
+die() {
+    say ""
+    say "中止: $*"
+    exit 3
+}
+
+shm_clean() {
+    local n
+    for n in "${SHM_NAMES[@]}"; do rm -f "/dev/shm/${n}"; done
+}
+
+stop_pid() { # $1=PID（timeout のもの）$2=待つ秒数
+    local p="$1" i
+    [ -n "$p" ] || return 0
+    kill -TERM "$p" 2>/dev/null
+    for i in $(seq 1 "$2"); do
+        kill -0 "$p" 2>/dev/null || break
+        sleep 1
+    done
+    kill -0 "$p" 2>/dev/null && kill -KILL "$p" 2>/dev/null
+    wait "$p" 2>/dev/null
+}
+
+# 残ったプロセスを止め、共有メモリを消し、hugepages を元の値へ戻す（EXIT で必ず呼ばれる）
+cleanup() {
+    stop_pid "$CON_PID" 5; CON_PID=""
+    stop_pid "$TX_PID" 15; TX_PID=""
+    stop_pid "$RX_PID" 30; RX_PID=""
+    shm_clean
+    if [ "$HP_CHANGED" -eq 1 ] && [ -n "$HP_ORIG" ]; then
+        if echo "$HP_ORIG" >"$HP_NR" 2>/dev/null; then
+            say "hugepages（2MiB）を元の値 ${HP_ORIG} に戻しました（現在 $(cat "$HP_NR" 2>/dev/null)）。"
+        else
+            say "警告: hugepages を元の値に戻せませんでした。次のコマンドで戻してください:"
+            say "  echo ${HP_ORIG} | sudo tee ${HP_NR}"
+        fi
+        HP_CHANGED=0
+    fi
+}
+trap cleanup EXIT
+trap 'say ""; say "中断されました。"; exit 130' INT TERM
+
+meminfo_kb() { awk -v k="$1:" '$1 == k { print $2 }' /proc/meminfo; }
+# key=value のファイルから値を読む。無ければ空
+kv() { awk -v k="$1" 'index($0, k "=") == 1 { print substr($0, length(k) + 2); exit }' "$2" 2>/dev/null; }
+# 数値の比較（awk）。例: num_ok "$x" ">= 10"
+num_ok() { [ -n "$1" ] && awk -v x="$1" "BEGIN { exit !(x $2) }"; }
+now_s() { date +%s.%N; }
+# 時刻 $1（now_s の値）まで待つ
+sleep_until() { local d; d=$(awk -v t="$1" -v n="$(now_s)" 'BEGIN { d = t - n; print (d > 0 ? d : 0) }'); sleep "$d"; }
+# プロセスの CPU 時間（全スレッドの user+system、clock tick）
+proc_ticks() { [ -n "$1" ] && awk '{ print $14 + $15 }' "/proc/$1/stat" 2>/dev/null || echo ""; }
+# 全体の CPU（合計、idle+iowait、steal。clock tick）
+sys_ticks() { awk '/^cpu / { t = 0; for (i = 2; i <= 9; i++) t += $i; print t, $5 + $6, $9; exit }' /proc/stat; }
+# timeout の子（実際のプログラム）の PID
+child_of() { [ -n "$1" ] && pgrep -P "$1" 2>/dev/null | head -n 1; }
+
+say "============================================================================="
+say " 受信部の 4 系統化と合成部への受け渡しの検証（ステップ1b、検証専用）"
+say "============================================================================="
+
+# -----------------------------------------------------------------------------
+# 1) 前提の確認（読み取りのみ）
+# -----------------------------------------------------------------------------
+[ "$(id -u)" -eq 0 ] || die "root で実行してください（sudo bash $0）。hugepages の一時確保と、MTL の kernel socket に root 権限が要ります。"
+[ -f "${RX_DIR}/Makefile" ] || die "受信部のソースが見つかりません: ${RX_DIR}"
+[ -f "$TX_SRC" ] || die "送信プログラムのソースが見つかりません: ${TX_SRC}"
+[ -d "$SAMPLES" ] || die "試験用 SDP が見つかりません: ${SAMPLES}"
+for k in 1 2 3 4; do [ -f "${SAMPLES}/${VSDP[$k]}" ] || die "試験用 SDP がありません: ${SAMPLES}/${VSDP[$k]}"; done
+[ -f "$AUDIO_SDP" ] || die "音声の SDP がありません: ${AUDIO_SDP}"
+[ -d "$PREFIX" ] || die "${PREFIX} がありません。先に setup/verify-environment.sh を実行してください。"
+for c in gcc make pkg-config timeout nice pgrep getconf; do
+    command -v "$c" >/dev/null 2>&1 || die "${c} が見つかりません。"
+done
+[ -f "$HP_NR" ] || die "${HP_NR} がありません（2MiB の hugepages を使えないカーネル構成）。"
+[ -d /dev/shm ] || die "/dev/shm がありません（共有メモリを置けない）。"
+num_ok "$RUN_S" ">= ${STOP_AT} + 6" || die "RUN_S（${RUN_S}）は STOP_AT（${STOP_AT}）+ 6 以上にしてください。"
+case "$STOP_CH" in 1|2|3|4) ;; *) die "STOP_CH は 1〜4" ;; esac
+
+ARCH=$(gcc -dumpmachine 2>/dev/null || echo x86_64-linux-gnu)
+export PKG_CONFIG_PATH="${PREFIX}/lib/pkgconfig:${PREFIX}/lib/${ARCH}/pkgconfig:${PREFIX}/lib64/pkgconfig:${PREFIX}/share/pkgconfig"
+export LD_LIBRARY_PATH="${PREFIX}/lib:${PREFIX}/lib/${ARCH}:${PREFIX}/lib64"
+RPATH_FLAGS="-Wl,-rpath,${PREFIX}/lib -Wl,-rpath,${PREFIX}/lib/${ARCH} -Wl,-rpath,${PREFIX}/lib64"
+
+MTL_VER=$(pkg-config --modversion mtl 2>/dev/null) || die "pkg-config mtl が使えません（${PREFIX} に MTL が導入されていない）。"
+MTL_LIBDIR=$(pkg-config --variable=libdir mtl 2>/dev/null)
+case "$MTL_LIBDIR" in
+    "${PREFIX}"/*) ;;
+    *) die "pkg-config が ${PREFIX} 以外の MTL を参照しています（libdir=${MTL_LIBDIR}）。" ;;
+esac
+
+mkdir -p "$OUT" "$WORK_DIR" || die "${OUT} または ${WORK_DIR} を作れません。"
+
+LO_FLAGS=$(cat /sys/class/net/lo/flags 2>/dev/null || echo 0)
+LO_UP=$(( LO_FLAGS & 1 ))
+SHM_FREE_KB=$(df -Pk /dev/shm 2>/dev/null | awk 'NR == 2 { print $4 }')
+CLK_TCK=$(getconf CLK_TCK 2>/dev/null || echo 100)
+NCPU=$(nproc 2>/dev/null || echo 1)
+HAVE_PY=0
+command -v python3 >/dev/null 2>&1 && HAVE_PY=1
+
+{
+    say "日時                : $(date '+%Y-%m-%d %H:%M:%S %z')"
+    say "ホスト              : $(uname -n)  カーネル $(uname -r)"
+    say "OS                  : $(. /etc/os-release 2>/dev/null && echo "${PRETTY_NAME:-?}")"
+    say "CPU                 : ${NCPU} 個（$(awk -F: '/model name/ { sub(/^ +/, "", $2); print $2; exit }' /proc/cpuinfo)）"
+    say "メモリ              : MemTotal $(( $(meminfo_kb MemTotal) / 1024 )) MiB / MemAvailable $(( $(meminfo_kb MemAvailable) / 1024 )) MiB"
+    say "gcc                 : $(gcc --version 2>/dev/null | head -n1)"
+    say "MTL（pkg-config）   : ${MTL_VER}（libdir ${MTL_LIBDIR}）"
+    say "ハイパーバイザ      : $(systemd-detect-virt 2>/dev/null || echo 不明)"
+    say "lo                  : flags=${LO_FLAGS}（UP=${LO_UP}）"
+    say "/dev/shm            : 空き $(( ${SHM_FREE_KB:-0} / 1024 )) MiB（受信部は約 84 MiB を使う）"
+    say "hugepages（2MiB）   : nr=$(cat "$HP_NR") free=$(cat "${HP_DIR}/free_hugepages")（実行前）"
+    say "python3             : $( [ "$HAVE_PY" -eq 1 ] && python3 --version 2>&1 || echo なし（状態 JSON の確認は grep で行う） )"
+    if command -v git >/dev/null 2>&1 && git -C "$REPO_DIR" rev-parse --short HEAD >/dev/null 2>&1; then
+        say "リポジトリ          : $(git -C "$REPO_DIR" rev-parse --short HEAD)"
+    fi
+    say "設定                : RUN_S=${RUN_S} SETTLE_S=${SETTLE_S} STAGES=\"${STAGES}\" SCENARIOS=\"${SCENARIOS}\" FAULT_N=${FAULT_N} STOP_CH=${STOP_CH} STOP_AT=${STOP_AT}"
+    say "                      HUGEPAGES_2M=${HUGEPAGES_2M} MEM_RESERVE_MB=${MEM_RESERVE_MB} AUDIO_SDP_NAME=${AUDIO_SDP_NAME}"
+    say "系統と SDP          : 1=${VSDP[1]}（:${VPORT[1]}）2=${VSDP[2]}（:${VPORT[2]}）3=${VSDP[3]}（:${VPORT[3]}）4=${VSDP[4]}（:${VPORT[4]}）"
+    say "共有メモリ          : /dev/shm/${IPC_PREFIX}-video1〜4、/dev/shm/${IPC_PREFIX}-audio（試験中のみ）"
+    say "lcore               : 指定しない（3 つのプロセスのうち MTL を使う 2 つの lcore は MTL の共有メモリの管理に任せる）"
+} | tee "${OUT}/env.txt"
+
+[ "$LO_UP" -eq 1 ] || die "lo が UP になっていません。本スクリプトはネットワーク設定を変更しないため、ここで止めます。"
+[ "${SHM_FREE_KB:-0}" -ge 204800 ] || die "/dev/shm の空きが 200 MiB 未満です（$(( ${SHM_FREE_KB:-0} / 1024 )) MiB）。"
+for n in "${SHM_NAMES[@]}"; do
+    [ -e "/dev/shm/${n}" ] && say "注意: 前回の試験の共有メモリ /dev/shm/${n} が残っていたため消します（検証用の名前のみ）。"
+done
+shm_clean
+
+# -----------------------------------------------------------------------------
+# 2) ビルド
+# -----------------------------------------------------------------------------
+hr
+say "ビルド: ${WORK_DIR}"
+MTL_FLAGS=$(pkg-config --cflags --libs mtl)
+{
+    echo "+ make -C ${RX_DIR} BUILD=${WORK_DIR} RPATH_FLAGS=... (test_sdp test_ipc mv-ipc-consumer mv-receiver)"
+    make -C "$RX_DIR" BUILD="$WORK_DIR" RPATH_FLAGS="$RPATH_FLAGS" "$TEST_SDP_BIN" "$TEST_IPC_BIN" "$CON_BIN" "$RX_BIN" || exit 1
+    echo "+ gcc -std=gnu11 -O2 -g -Wall -Wextra -I${RX_DIR}/src -o ${TX_BIN} ${TX_SRC} mv_sdp.c mv_netvsc_guard.c ${MTL_FLAGS} -lpthread -lm ${RPATH_FLAGS}"
+    # shellcheck disable=SC2086  # pkg-config の出力と RPATH_FLAGS は空白で区切って渡す
+    gcc -std=gnu11 -O2 -g -Wall -Wextra -I"${RX_DIR}/src" -o "$TX_BIN" "$TX_SRC" \
+        "${RX_DIR}/src/mv_sdp.c" "${RX_DIR}/src/mv_netvsc_guard.c" $MTL_FLAGS -lpthread -lm $RPATH_FLAGS
+} >"${OUT}/build.log" 2>&1
+BUILD_RC=$?
+say "  コンパイラ警告: $(grep -c ': warning:' "${OUT}/build.log") 件（${OUT}/build.log）"
+grep ': warning:' "${OUT}/build.log" | head -n 20 | sed 's/^/    /'
+if [ "$BUILD_RC" -ne 0 ]; then
+    tail -n 40 "${OUT}/build.log"
+    die "ビルドに失敗しました（${OUT}/build.log）。"
+fi
+
+declare -A RESULT REASON
+set_result() { RESULT[$1]=$2; REASON[$1]=$3; }
+
+# -----------------------------------------------------------------------------
+# 3) 単体試験（MTL を初期化しない）
+# -----------------------------------------------------------------------------
+hr
+say "単体試験（MTL 不要）"
+"$TEST_SDP_BIN" "$SAMPLES" >"${OUT}/test_sdp.txt" 2>&1
+TEST_SDP_RC=$?
+say "  SDP: $(tail -n 1 "${OUT}/test_sdp.txt")（${OUT}/test_sdp.txt）"
+"$TEST_IPC_BIN" >"${OUT}/test_ipc.txt" 2>&1
+TEST_IPC_RC=$?
+say "  共有メモリ: $(tail -n 1 "${OUT}/test_ipc.txt")（${OUT}/test_ipc.txt）"
+grep '^並行試験\|^NG' "${OUT}/test_ipc.txt" | sed 's/^/    /'
+if [ "$TEST_SDP_RC" -eq 0 ] && [ "$TEST_IPC_RC" -eq 0 ]; then
+    set_result U PASS "test_sdp・test_ipc とも合格"
+else
+    set_result U FAIL "test_sdp の終了コード ${TEST_SDP_RC}、test_ipc の終了コード ${TEST_IPC_RC}"
+fi
+
+# --check-sdp: 4 系統＋音声の SDP を一度に解釈し、系統の一覧に番号どおり出ることを確かめる
+"$RX_BIN" --check-sdp --port-a kernel:lo --video1-sdp "${SAMPLES}/${VSDP[1]}" --video2-sdp "${SAMPLES}/${VSDP[2]}" \
+    --video3-sdp "${SAMPLES}/${VSDP[3]}" --video4-sdp "${SAMPLES}/${VSDP[4]}" --audio-sdp "$AUDIO_SDP" \
+    >"${OUT}/check-sdp-4ch.txt" 2>&1
+CHK4_RC=$?
+say "  4 系統＋音声の --check-sdp: 終了コード ${CHK4_RC}（0=すべて受理。${OUT}/check-sdp-4ch.txt）"
+sed -n '/系統の一覧/,/^結果/p' "${OUT}/check-sdp-4ch.txt" | sed 's/^/    /'
+
+# -----------------------------------------------------------------------------
+# 4) 安全確認（読み取りのみ。MTL は初期化しない）
+# -----------------------------------------------------------------------------
+hr
+"$RX_BIN" --video1-sdp "${SAMPLES}/${VSDP[1]}" --port-a kernel:lo --preflight >"${OUT}/preflight-receiver.txt" 2>&1
+PF_RX=$?
+"$TX_BIN" --video-sdp "1:${SAMPLES}/${VSDP[1]}" --port-a kernel:lo --preflight >"${OUT}/preflight-tx.txt" 2>&1
+PF_TX=$?
+sed -n '/安全確認/,$p' "${OUT}/preflight-receiver.txt"
+[ "$PF_RX" -eq 0 ] && [ "$PF_TX" -eq 0 ] ||
+    die "安全確認で中止しました（${OUT}/preflight-receiver.txt、preflight-tx.txt）。hugepages もネットワーク設定も変更していません。"
+if [ "$PREFLIGHT_ONLY" = "1" ]; then
+    hr
+    say "PREFLIGHT_ONLY=1 のため、ここで終了します（hugepages も MTL も触っていません）。"
+    say "単体試験: ${RESULT[U]}  ${REASON[U]}"
+    say "保存先: ${OUT}"
+    exit 0
+fi
+
+# -----------------------------------------------------------------------------
+# 5) hugepages の一時確保（足りていれば何もしない）
+# -----------------------------------------------------------------------------
+hr
+hp_nr=$(cat "$HP_NR")
+hp_free=$(cat "${HP_DIR}/free_hugepages")
+say "hugepages（2MiB）: 現在 nr=${hp_nr} free=${hp_free}、目標 free>=${HUGEPAGES_2M}（受信部と送信の 2 プロセスで使う）"
+if [ "$hp_free" -ge "$HUGEPAGES_2M" ]; then
+    say "  足りているため変更しません。"
+else
+    avail_mb=$(( $(meminfo_kb MemAvailable) / 1024 ))
+    need=$HUGEPAGES_2M
+    add=$(( need - hp_free ))
+    if [ $(( avail_mb - add * 2 )) -lt "$MEM_RESERVE_MB" ]; then
+        need=$HUGEPAGES_MIN
+        add=$(( need - hp_free ))
+        say "  メモリに余裕がないため、目標を ${need} ページに下げます（MemAvailable ${avail_mb} MiB）。"
+    fi
+    if [ "$add" -gt 0 ] && [ $(( avail_mb - add * 2 )) -lt "$MEM_RESERVE_MB" ]; then
+        die "hugepages を ${add} ページ（$(( add * 2 )) MiB）増やすと、OS 用に残すメモリ（${MEM_RESERVE_MB} MiB）を割り込みます（MemAvailable ${avail_mb} MiB）。"
+    fi
+    if [ "$add" -gt 0 ]; then
+        HP_ORIG=$hp_nr
+        echo "$HP_ORIG" >"${OUT}/hugepages-orig.txt"
+        say "  一時的に nr_hugepages を ${hp_nr} → $(( hp_nr + add )) にします（終了時に ${HP_ORIG} へ戻します）。"
+        say "  ※ 万一戻らなかった場合: echo ${HP_ORIG} | sudo tee ${HP_NR}"
+        HP_CHANGED=1
+        echo $(( hp_nr + add )) >"$HP_NR" || die "nr_hugepages に書けませんでした。"
+        hp_free=$(cat "${HP_DIR}/free_hugepages")
+        say "  確保後: nr=$(cat "$HP_NR") free=${hp_free}"
+        [ "$hp_free" -ge "$HUGEPAGES_MIN" ] || die "hugepages を ${HUGEPAGES_MIN} ページ確保できませんでした（free=${hp_free}。メモリの断片化の可能性）。"
+    fi
+fi
+
+# -----------------------------------------------------------------------------
+# 6) 試験
+# -----------------------------------------------------------------------------
+# 1 回の試験。RX_V[k]／TX_V[k] に系統 k の SDP（空なら使わない）を入れてから呼ぶ。
+#   $1=名前 $2=--stop-video の値（空なら止めない）$3=受け側が読む系統（例 "1,2,3,4"）
+# 受信部を起動 → 受け側を起動 → 送信を RUN_S 秒 → 受け側を送信終了の 2 秒前に止める →
+# 送信終了 → SETTLE_S 秒待って受信部を止める。CPU は送信開始の 3 秒後から受け側を止めるまでを測る。
+declare -A RX_V TX_V
+run_case() {
+    local name="$1" stop="$2" con_ch="$3" d="${OUT}/$1" rargs=() targs=() k i
+    mkdir -p "$d"
+    CASE_RX_STARTED=0; CASE_TX_RC=""; CASE_RX_RC=""
+    CPU_RX=""; CPU_TX=""; CPU_CON=""; CPU_SYS=""; CPU_STEAL=""
+    rargs=(--port-a kernel:lo --ipc-prefix "$IPC_PREFIX" --ipc-unlink --ipc-mode 0600
+           --status-json "${d}/status.json" --status-interval-ms 500
+           --stats-interval 5 --stats-json "${d}/stats.jsonl" --summary "${d}/summary.txt"
+           --field-log "${d}/fields.csv" --audio-sdp "$AUDIO_SDP")
+    targs=(--port-a kernel:lo --seconds "$RUN_S" --audio-sdp "$AUDIO_SDP")
+    for k in 1 2 3 4; do
+        [ -n "${RX_V[$k]:-}" ] && rargs+=("--video${k}-sdp" "${RX_V[$k]}")
+        [ -n "${TX_V[$k]:-}" ] && targs+=(--video-sdp "${k}:${TX_V[$k]}")
+    done
+    [ -n "$stop" ] && targs+=(--stop-video "$stop")
+    printf '%q ' "$RX_BIN" "${rargs[@]}" >"${d}/command-receiver.txt"
+    printf '%q ' "$TX_BIN" "${targs[@]}" >"${d}/command-tx.txt"
+    shm_clean
+
+    (
+        cd "$d" || exit 3
+        exec timeout -k 10 $(( RUN_S + 300 )) nice -n 10 "$RX_BIN" "${rargs[@]}"
+    ) >"${d}/receiver.log" 2>&1 &
+    RX_PID=$!
+    for i in $(seq 1 90); do
+        grep -q '受信を開始' "${d}/receiver.log" 2>/dev/null && break
+        kill -0 "$RX_PID" 2>/dev/null || break
+        sleep 1
+    done
+    if ! grep -q '受信を開始' "${d}/receiver.log" 2>/dev/null; then
+        say "  受信部が起動しませんでした。受信部のログ（末尾 30 行）:"
+        tail -n 30 "${d}/receiver.log" | sed 's/^/    /'
+        stop_pid "$RX_PID" 30; CASE_RX_RC=$?; RX_PID=""
+        return
+    fi
+    CASE_RX_STARTED=1
+    say "  受信部を起動しました（${i} 秒）。共有メモリ: $(ls /dev/shm 2>/dev/null | grep -c "^${IPC_PREFIX}-") 個"
+    ls -l /dev/shm/"${IPC_PREFIX}"-* >"${d}/shm-objects.txt" 2>&1
+
+    (
+        cd "$d" || exit 3
+        exec timeout -k 5 $(( RUN_S + 200 )) nice -n 10 "$CON_BIN" --prefix "$IPC_PREFIX" --channels "$con_ch" \
+            --hold-ms "$HOLD_MS" --wait 10 --summary "${d}/consumer.txt" --events "${d}/consumer-events.txt" \
+            --fields-csv "${d}/consumer-fields.csv"
+    ) >"${d}/consumer.log" 2>&1 &
+    CON_PID=$!
+
+    (
+        cd "$d" || exit 3
+        exec timeout -k 10 $(( RUN_S + 120 )) nice -n 10 "$TX_BIN" "${targs[@]}"
+    ) >"${d}/tx.log" 2>&1 &
+    TX_PID=$!
+    for i in $(seq 1 300); do
+        grep -q '送信を開始しました' "${d}/tx.log" 2>/dev/null && break
+        kill -0 "$TX_PID" 2>/dev/null || break
+        sleep 0.2
+    done
+    local t0
+    t0=$(now_s)
+    if ! grep -q '送信を開始しました' "${d}/tx.log" 2>/dev/null; then
+        say "  送信プログラムが送信を始めませんでした。送信のログ（末尾 20 行）:"
+        tail -n 20 "${d}/tx.log" | sed 's/^/    /'
+    else
+        say "  送信を開始しました（${RUN_S} 秒$( [ -n "$stop" ] && echo "、系統 ${stop%@*} は ${stop#*@} 秒で停止" )）。"
+        # CPU の計測（送信開始の 3 秒後から）
+        sleep_until "$(awk -v t="$t0" 'BEGIN { print t + 3 }')"
+        local prx ptx pcon s1 s2 r1 x1 c1 r2 x2 c2 ta tb
+        prx=$(child_of "$RX_PID"); ptx=$(child_of "$TX_PID"); pcon=$(child_of "$CON_PID")
+        r1=$(proc_ticks "$prx"); x1=$(proc_ticks "$ptx"); c1=$(proc_ticks "$pcon"); s1=$(sys_ticks); ta=$(now_s)
+        if [ -n "$stop" ]; then
+            sleep_until "$(awk -v t="$t0" -v a="${stop#*@}" 'BEGIN { print t + a + 2.5 }')"
+            cp "${d}/status.json" "${d}/status-after-stop.json" 2>/dev/null
+        fi
+        sleep_until "$(awk -v t="$t0" -v r="$RUN_S" 'BEGIN { print t + r - 2 }')"
+        r2=$(proc_ticks "$prx"); x2=$(proc_ticks "$ptx"); c2=$(proc_ticks "$pcon"); s2=$(sys_ticks); tb=$(now_s)
+        cp "${d}/status.json" "${d}/status-running.json" 2>/dev/null
+        pct() { [ -n "$1" ] && [ -n "$2" ] && awk -v a="$1" -v b="$2" -v hz="$CLK_TCK" -v t0="$ta" -v t1="$tb" \
+                'BEGIN { printf "%.0f", (b - a) / hz / (t1 - t0) * 100 }'; }
+        CPU_RX=$(pct "$r1" "$r2"); CPU_TX=$(pct "$x1" "$x2"); CPU_CON=$(pct "$c1" "$c2")
+        read -r CPU_SYS CPU_STEAL < <(awk -v a="$s1" -v b="$s2" 'BEGIN { split(a, p, " "); split(b, q, " ");
+            t = q[1] - p[1]; if (t <= 0) { print "? ?"; exit } printf "%.0f %.1f\n", (t - (q[2] - p[2])) / t * 100, (q[3] - p[3]) / t * 100 }')
+        {
+            echo "window_s=$(awk -v a="$ta" -v b="$tb" 'BEGIN { printf "%.1f", b - a }')"
+            echo "cpu.receiver_pct=${CPU_RX}"
+            echo "cpu.tx_pct=${CPU_TX}"
+            echo "cpu.consumer_pct=${CPU_CON}"
+            echo "cpu.system_busy_pct=${CPU_SYS}"
+            echo "cpu.steal_pct=${CPU_STEAL}"
+            echo "cpu.count=${NCPU}"
+        } >"${d}/cpu.txt"
+    fi
+    stop_pid "$CON_PID" 5; CON_PID=""
+    wait "$TX_PID" 2>/dev/null
+    CASE_TX_RC=$?
+    TX_PID=""
+    say "  送信の終了コード: ${CASE_TX_RC}（$(grep -E '^tx\.video[0-9]\.fields=|^tx\.audio\.frames=' "${d}/tx.log" | tr '\n' ' ')）"
+    sleep "$SETTLE_S"
+    stop_pid "$RX_PID" 30
+    CASE_RX_RC=$?
+    RX_PID=""
+    say "  受信部の終了コード: ${CASE_RX_RC}  CPU（1 CPU＝100%、${NCPU} CPU）: 受信部 ${CPU_RX:-?}% 送信 ${CPU_TX:-?}% 受け側 ${CPU_CON:-?}% 全体の使用率 ${CPU_SYS:-?}% steal ${CPU_STEAL:-?}%"
+    say "  hugepages（2MiB）: free=$(cat "${HP_DIR}/free_hugepages")（試験後）、残った共有メモリ $(ls /dev/shm 2>/dev/null | grep -c "^${IPC_PREFIX}-") 個"
+}
+
+# 受信部側（summary.txt）の映像 1 系統。$1=summary $2=系統 $3=送った秒数 $4=出力先
+judge_rx_video() {
+    local s="$1" k="$2" secs="$3" p="video$2" fails=() exp fields rate inc
+    exp=$(kv "$p.expected_rate" "$s"); fields=$(kv "$p.fields" "$s"); rate=$(kv "$p.rate_fps" "$s"); inc=$(kv "$p.incomplete" "$s")
+    [ "$(kv "$p.config_state" "$s")" = active ] || fails+=("系統の状態 $(kv "$p.config_state" "$s")（期待 active）")
+    num_ok "$fields" ">= ${secs} * ${exp:-0} * 0.8" || fails+=("フィールド数 ${fields:-なし}（期待 ${secs} 秒 × ${exp:-?} の 8 割以上）")
+    num_ok "$rate" ">= ${exp:-0} * 0.98 && x <= ${exp:-0} * 1.02" || fails+=("受信レート ${rate:-なし}/s（期待 ${exp:-?} ±2%）")
+    num_ok "$inc" "<= ${fields:-0} * 0.01" || fails+=("欠けたフィールド ${inc:-?} 件（1% 超）")
+    [ "$(kv "$p.field_lines_min" "$s")" = 540 ] && [ "$(kv "$p.field_lines_max" "$s")" = 540 ] ||
+        fails+=("フィールドのライン数 $(kv "$p.field_lines_min" "$s")〜$(kv "$p.field_lines_max" "$s")（期待 540）")
+    [ "$(kv "$p.data_size" "$s")" = 2592000 ] && [ "$(kv "$p.linesize" "$s")" = 4800 ] ||
+        fails+=("data_size $(kv "$p.data_size" "$s")／linesize $(kv "$p.linesize" "$s")（期待 2592000／4800）")
+    [ "$(kv "$p.parity_errors" "$s")" = 0 ] || fails+=("第1／第2の並びの乱れ $(kv "$p.parity_errors" "$s") 件")
+    [ "$(kv "$p.rtp_grid_errors" "$s")" = 0 ] || fails+=("rtp_timestamp の周期外れ $(kv "$p.rtp_grid_errors" "$s") 件")
+    [ "$(kv "$p.ipc.oversize" "$s")" = 0 ] || fails+=("共有メモリに入らなかったフィールド $(kv "$p.ipc.oversize" "$s") 件")
+    [ ${#fails[@]} -eq 0 ] && JR=PASS || JR=FAIL
+    {
+        echo "  受信部 系統${k}: ${JR}  フィールド ${fields:-?}（第1 $(kv "$p.fields_first" "$s")／第2 $(kv "$p.fields_second" "$s")）、${rate:-?}/s、欠け ${inc:-?}、パケット損失 $(kv "$p.mtl.a.lost" "$s")、MTL の取り出し失敗 $(kv "$p.mtl.slot_get_frame_fail" "$s")、並びの乱れ $(kv "$p.parity_errors" "$s")、周期外れ $(kv "$p.rtp_grid_errors" "$s")、飛び $(kv "$p.rtp_skipped_fields" "$s")、共有メモリへ $(kv "$p.ipc.published" "$s") 枚（複写 平均 $(kv "$p.ipc.copy_ms_avg" "$s") ms／最大 $(kv "$p.ipc.copy_ms_max" "$s") ms）"
+        for x in "${fails[@]}"; do echo "    FAIL: $x"; done
+    } | tee -a "$4"
+}
+
+# 受け側（consumer.txt）の映像 1 系統。$1=consumer.txt $2=系統 $3=期待レート $4=出力先
+# JC_CH（系統番号の一貫性）、JC_SEQ（確認6）、JC（全体）を返す
+judge_con_video() {
+    local c="$1" k="$2" exp="$3" p="ch$2" fails=() chf=() seqf=() rate m
+    [ "$(kv "$p.present" "$c")" = 1 ] || fails+=("共有メモリを開けていない")
+    [ "$(kv "$p.header_channel" "$c")" = "$k" ] || chf+=("共有メモリのヘッダの系統番号 $(kv "$p.header_channel" "$c")（期待 ${k}）")
+    num_ok "$(kv "$p.fields" "$c")" "> 0" || fails+=("フィールドを 1 枚も読めていない")
+    num_ok "$(kv "$p.tag_ok" "$c")" "> 0" || chf+=("送信側が画素に書いた系統番号を確認できたフィールドが無い")
+    for m in slot_channel_errors tag_channel_errors tag_channel_absent; do
+        [ "$(kv "$p.$m" "$c")" = 0 ] || chf+=("${m} $(kv "$p.$m" "$c")")
+    done
+    for m in parity_errors rtp_backwards rtp_grid_errors; do
+        [ "$(kv "$p.$m" "$c")" = 0 ] || seqf+=("${m} $(kv "$p.$m" "$c")")
+    done
+    for m in tag_line_errors tag_field_errors size_errors; do
+        [ "$(kv "$p.$m" "$c")" = 0 ] || fails+=("${m} $(kv "$p.$m" "$c")")
+    done
+    rate=$(kv "$p.rate_fps" "$c")
+    num_ok "$rate" ">= ${exp:-0} * 0.98 && x <= ${exp:-0} * 1.02" || fails+=("受け側で見た到着レート ${rate:-なし}/s（期待 ${exp:-?} ±2%）")
+    [ ${#chf[@]} -eq 0 ] && JC_CH=PASS || JC_CH=FAIL
+    [ ${#seqf[@]} -eq 0 ] && num_ok "$(kv "$p.fields" "$c")" "> 0" && JC_SEQ=PASS || JC_SEQ=FAIL
+    [ ${#fails[@]} -eq 0 ] && [ "$JC_CH" = PASS ] && [ "$JC_SEQ" = PASS ] && JC=PASS || JC=FAIL
+    {
+        echo "  受け側 系統${k}: ${JC}  読んだ $(kv "$p.fields" "$c") 枚（第1 $(kv "$p.fields_first" "$c")／第2 $(kv "$p.fields_second" "$c")）、到着 ${rate:-?}/s、ヘッダの系統番号 $(kv "$p.header_channel" "$c")、画素の系統番号 一致 $(kv "$p.tag_ok" "$c")／不一致 $(kv "$p.tag_channel_errors" "$c")、第1／第2の乱れ $(kv "$p.parity_errors" "$c")、rtp の逆行 $(kv "$p.rtp_backwards" "$c")、周期外れ $(kv "$p.rtp_grid_errors" "$c")、飛び $(kv "$p.rtp_skipped_fields" "$c")"
+        echo "                   送信から抜けた通し番号 $(kv "$p.tag_counter_gaps" "$c")、読んでいる間の上書き $(kv "$p.torn" "$c")、取り出しが間に合わず読めず $(kv "$p.seq_gaps" "$c")、新着なしの周期 $(kv "$p.repeat_ticks" "$c")／2 枚以上の周期 $(kv "$p.multi_ticks" "$c")、到着→取り出し 平均 $(kv "$p.pickup_ms_avg" "$c") ms／最大 $(kv "$p.pickup_ms_max" "$c") ms、タイル（最後）$(kv "$p.tile_final" "$c")"
+        for x in "${chf[@]}" "${seqf[@]}" "${fails[@]}"; do echo "    FAIL: $x"; done
+    } | tee -a "$4"
+}
+
+# 音声（受信部と受け側）。$1=summary $2=consumer.txt $3=出力先
+judge_audio() {
+    local s="$1" c="$2" fails=() rate exp p1 p2
+    rate=$(kv audio.rate_hz "$s"); exp=$(kv audio.expected_rate_hz "$s")
+    p1=$(kv audio.peak_dbfs_ch1 "$c"); p2=$(kv audio.peak_dbfs_ch2 "$c")
+    num_ok "$rate" ">= ${exp:-0} * 0.99 && x <= ${exp:-0} * 1.01" || fails+=("受信部のサンプルレート ${rate:-なし} Hz（期待 ${exp:-?} ±1%）")
+    num_ok "$(kv audio.blocks "$c")" "> 0" || fails+=("受け側が音声のブロックを読めていない")
+    [ "$(kv audio.channels "$c")" = 2 ] || fails+=("受け側で見たチャンネル数 $(kv audio.channels "$c")（期待 2。FR-AUD-04）")
+    num_ok "$p1" ">= -6.52 && x <= -5.52" || fails+=("受け側で見た ch1 のピーク ${p1:-なし} dBFS（期待 −6.02 ±0.5）")
+    num_ok "$p2" ">= -12.54 && x <= -11.54" || fails+=("受け側で見た ch2 のピーク ${p2:-なし} dBFS（期待 −12.04 ±0.5）")
+    [ ${#fails[@]} -eq 0 ] && JA=PASS || JA=FAIL
+    {
+        echo "  音声: ${JA}  受信部 ${rate:-?} Hz（フレーム $(kv audio.frames "$s")、rtp の飛び $(kv audio.rtp_gaps "$s")）／受け側 $(kv audio.blocks "$c") ブロック、$(kv audio.rate_hz "$c") Hz、$(kv audio.channels "$c") ch、ピーク ch1 ${p1:-?} / ch2 ${p2:-?} dBFS、rtp の飛び $(kv audio.rtp_gaps "$c")、読めず $(kv audio.seq_gaps "$c")"
+        for x in "${fails[@]}"; do echo "    FAIL: $x"; done
+    } | tee -a "$3"
+}
+
+# 状態 JSON の確認。$1=ファイル $2=期待（"系統:config_state:state:SDP名:ポート" を ; で区切る。- は確認しない）
+# 戻り値 0=一致。結果を標準出力へ
+check_status() {
+    local f="$1" spec="$2"
+    if [ ! -s "$f" ]; then echo "NG 状態 JSON がありません: $f"; return 1; fi
+    if [ "$HAVE_PY" -eq 1 ]; then
+        PYTHONIOENCODING=utf-8 python3 - "$f" "$spec" "$IPC_PREFIX" <<'PY'
+import json, sys
+path, spec, prefix = sys.argv[1], sys.argv[2], sys.argv[3]
+try:
+    st = json.load(open(path, encoding="utf-8"))
+except Exception as e:
+    print(f"NG 状態 JSON を読めない: {e}")
+    sys.exit(1)
+ok = True
+def ng(msg):
+    global ok
+    ok = False
+    print("NG " + msg)
+if st.get("schema") != "multiviewer.receiver.status" or st.get("version") != 1:
+    ng(f"schema/version が想定と違う: {st.get('schema')} {st.get('version')}")
+vids = {v.get("channel"): v for v in st.get("video", [])}
+if sorted(k for k in vids if isinstance(k, int)) != [1, 2, 3, 4] or len(st.get("video", [])) != 4:
+    ng(f"video の系統番号が 1〜4 の 4 つでない: {[v.get('channel') for v in st.get('video', [])]}")
+for i, v in enumerate(st.get("video", [])):
+    if v.get("channel") != i + 1:
+        ng(f"video[{i}] の系統番号が {v.get('channel')}（配列の位置と番号がずれている）")
+for item in spec.split(";"):
+    ch, cs, state, sdp, port = item.split(":")
+    ch = int(ch)
+    v = vids.get(ch)
+    if v is None:
+        ng(f"系統{ch} が無い")
+        continue
+    got = []
+    if v.get("config_state") != cs:
+        ng(f"系統{ch} の config_state={v.get('config_state')}（期待 {cs}）")
+    got.append(f"config_state={v.get('config_state')}")
+    if state != "-":
+        if v.get("state") != state:
+            ng(f"系統{ch} の state={v.get('state')}（期待 {state}）")
+        got.append(f"state={v.get('state')}")
+    s = v.get("sdp") or {}
+    if sdp != "-":
+        fn = s.get("file") or ""
+        if not fn.endswith("/" + sdp) and fn != sdp:
+            ng(f"系統{ch} の sdp.file={fn}（期待 …/{sdp}）")
+        got.append(f"sdp={fn.rsplit('/', 1)[-1]}")
+    if port != "-":
+        p = ((s.get("legs") or {}).get("a") or {}).get("udp_port")
+        if str(p) != port:
+            ng(f"系統{ch} の sdp.legs.a.udp_port={p}（期待 {port}）")
+        got.append(f"port={p}")
+    obj = (v.get("ipc") or {}).get("object")
+    if obj != f"/{prefix}-video{ch}":
+        ng(f"系統{ch} の ipc.object={obj}（期待 /{prefix}-video{ch}）")
+    got.append(f"ipc={obj}")
+    if cs in ("rejected", "failed"):
+        if not v.get("reason"):
+            ng(f"系統{ch} に理由（reason）が無い")
+        got.append(f"reason={v.get('reason')}")
+    if cs == "active" and state == "receiving":
+        pd = v.get("path_diff") or {}
+        if pd.get("available") is not False or not pd.get("reason"):
+            ng(f"系統{ch} の path_diff が「取得不可＋理由」になっていない（1 系統受信のため推定値を出さないこと）: {pd}")
+    print(f"  系統{ch}: " + "、".join(got))
+a = st.get("audio") or {}
+print(f"  音声: config_state={a.get('config_state')} state={a.get('state')} ipc={(a.get('ipc') or {}).get('object')}")
+print("OK" if ok else "NG（上記）")
+sys.exit(0 if ok else 1)
+PY
+        return $?
+    fi
+    # python3 が無い場合: 系統番号・設定上の状態・受信状態の並びだけを grep で確かめる
+    local item ch cs state rc=0 got
+    for item in ${spec//;/ }; do
+        IFS=: read -r ch cs state _ _ <<<"$item"
+        got=$(grep -o "\"channel\":${ch},\"config_state\":\"[a-z]*\",\"config_state_ja\":\"[^\"]*\",\"enabled\":[a-z]*,\"state\":\"[a-z_]*\"" "$f" | head -n 1)
+        if [ -z "$got" ] || ! grep -q "\"config_state\":\"${cs}\"" <<<"$got" ||
+            { [ "$state" != - ] && ! grep -q "\"state\":\"${state}\"" <<<"$got"; }; then
+            echo "NG 系統${ch}: ${got:-見つからない}（期待 ${cs}／${state}）"; rc=1
+        else
+            echo "  系統${ch}: ${got}"
+        fi
+    done
+    [ "$rc" -eq 0 ] && echo "OK（grep による簡易確認）"
+    return "$rc"
+}
+
+declare -A STAGE_RES STAGE_NOTE
+MAX_OK=0
+LAST_P=""
+PF_LIMIT=""
+
+# --- P: 段階的な性能確認 -----------------------------------------------------
+run_stage() { # $1=系統数
+    local n="$1" name="P${1}" d="${OUT}/P${1}" k chs="" ok=1 perf=() s c exp
+    RX_V=(); TX_V=()
+    for k in $(seq 1 "$n"); do
+        RX_V[$k]="${SAMPLES}/${VSDP[$k]}"; TX_V[$k]="${SAMPLES}/${VSDP[$k]}"
+        chs="${chs:+${chs},}${k}"
+    done
+    hr
+    say "${name}: 映像 ${n} 系統（$(for k in $(seq 1 "$n"); do printf '%s=%s ' "$k" "${VSDP[$k]}"; done)）＋音声 ${AUDIO_SDP_NAME}"
+    run_case "$name" "" "$chs"
+    s="${d}/summary.txt"; c="${d}/consumer.txt"
+    : >"${d}/judge.txt"
+    if [ "$CASE_RX_STARTED" -ne 1 ] || [ ! -s "$s" ] || [ ! -s "$c" ]; then
+        STAGE_RES[$n]=FAIL; STAGE_NOTE[$n]="受信部または受け側の集計が無い（${d}）"
+        say "  ${name}: FAIL（${STAGE_NOTE[$n]}）"
+        return
+    fi
+    LAST_P="$n"
+    for k in $(seq 1 "$n"); do
+        judge_rx_video "$s" "$k" "$RUN_S" "${d}/judge.txt"
+        [ "$JR" = PASS ] || { ok=0; perf+=("受信部 系統${k}"); }
+        exp=$(kv "video${k}.expected_rate" "$s")
+        judge_con_video "$c" "$k" "${exp:-59.94}" "${d}/judge.txt"
+        [ "$JC" = PASS ] || { ok=0; perf+=("受け側 系統${k}"); }
+    done
+    judge_audio "$s" "$c" "${d}/judge.txt"
+    [ "$JA" = PASS ] || { ok=0; perf+=("音声"); }
+    [ "$CASE_TX_RC" = 0 ] || { ok=0; perf+=("送信プログラムの終了コード ${CASE_TX_RC}"); }
+    echo "  受け側の周期: $(kv consumer.tick_rate_hz "$c") Hz、最大の遅れ $(kv consumer.tick_late_max_ms "$c") ms、5ms 超の遅れ $(kv consumer.ticks_late_over_5ms "$c") 回" | tee -a "${d}/judge.txt"
+    echo "  CPU: 受信部 ${CPU_RX:-?}%、送信 ${CPU_TX:-?}%、受け側 ${CPU_CON:-?}%、全体の使用率 ${CPU_SYS:-?}%（${NCPU} CPU）、steal ${CPU_STEAL:-?}%" | tee -a "${d}/judge.txt"
+    if [ "$ok" -eq 1 ]; then
+        STAGE_RES[$n]=PASS; STAGE_NOTE[$n]="全系統でレート ±2%・欠け 1% 以下・並びの乱れなし"
+        MAX_OK=$n
+    else
+        STAGE_RES[$n]=FAIL; STAGE_NOTE[$n]="不成立: ${perf[*]}"
+    fi
+    say "  ${name}: ${STAGE_RES[$n]}  ${STAGE_NOTE[$n]}"
+}
+
+# --- F: 1 系統の送信だけを止める ----------------------------------------------
+run_fault() {
+    local n="$1" d="${OUT}/F" k chs="" s c exp ok2=1 ok3=1 ok4=1 sd sg rd st_spec note=""
+    RX_V=(); TX_V=()
+    for k in $(seq 1 "$n"); do
+        RX_V[$k]="${SAMPLES}/${VSDP[$k]}"; TX_V[$k]="${SAMPLES}/${VSDP[$k]}"
+        chs="${chs:+${chs},}${k}"
+    done
+    hr
+    say "F: 映像 ${n} 系統＋音声。送信開始から ${STOP_AT} 秒で系統${STOP_CH} の送信だけを止める"
+    run_case F "${STOP_CH}@${STOP_AT}" "$chs"
+    s="${d}/summary.txt"; c="${d}/consumer.txt"
+    : >"${d}/judge.txt"
+    F_C2=FAIL; F_C3=FAIL; F_C4=FAIL
+    if [ "$CASE_RX_STARTED" -ne 1 ] || [ ! -s "$s" ] || [ ! -s "$c" ]; then
+        F_NOTE="受信部または受け側の集計が無い（${d}）"
+        say "  F: ${F_NOTE}"
+        return
+    fi
+    grep -q "映像 系統${STOP_CH} の送信を止めた" "${d}/tx.log" || { ok2=0; ok3=0; ok4=0; note="送信プログラムが系統${STOP_CH} を止めていない（tx.log）"; }
+    # 確認2: 他の系統は受信を続ける（受け側は送信終了の 2 秒前まで読む）
+    for k in $(seq 1 "$n"); do
+        [ "$k" = "$STOP_CH" ] && continue
+        judge_rx_video "$s" "$k" "$RUN_S" "${d}/judge.txt"; [ "$JR" = PASS ] || ok2=0
+        exp=$(kv "video${k}.expected_rate" "$s")
+        judge_con_video "$c" "$k" "${exp:-59.94}" "${d}/judge.txt"; [ "$JC" = PASS ] || ok2=0
+        if [ "$(kv "ch${k}.stale_events" "$c")" != 0 ] || [ "$(kv "ch${k}.ticks_nosignal" "$c")" != 0 ] ||
+            [ "$(kv "ch${k}.tile_final" "$c")" != picture ]; then
+            ok2=0
+            echo "    FAIL: 系統${k} が途中で保持不可になった（保持不可 $(kv "ch${k}.stale_events" "$c") 回、保持不可の周期 $(kv "ch${k}.ticks_nosignal" "$c")、最後のタイル $(kv "ch${k}.tile_final" "$c")）" | tee -a "${d}/judge.txt"
+        fi
+    done
+    # 止めた系統（受け側の判断と、受信部の状態表示）
+    sd=$(kv "ch${STOP_CH}.stale_delay_ms_last" "$c")
+    sg=$(kv "ch${STOP_CH}.sig_nosignal_delay_ms_last" "$c")
+    rd=$(kv "video${STOP_CH}.no_signal_delay_ms" "$s")
+    {
+        echo "  止めた系統${STOP_CH}: 受信部のフィールド $(kv "video${STOP_CH}.fields" "$s")（並びの乱れ $(kv "video${STOP_CH}.parity_errors" "$s")）、受け側 $(kv "ch${STOP_CH}.fields" "$c") 枚（並びの乱れ $(kv "ch${STOP_CH}.parity_errors" "$c")、逆行 $(kv "ch${STOP_CH}.rtp_backwards" "$c")）"
+        echo "    受け側の「保持不可」（FR-CMP-12、保持上限 ${HOLD_MS} ms）: $(kv "ch${STOP_CH}.stale_events" "$c") 回、最後の到着から ${sd:-?} ms で判断（期待 ${HOLD_MS}〜250。59.94Hz の 1 周期 16.7ms ぶんの遅れを含む）"
+        echo "    受信部の状態表示「信号なし」（FR-GUI-11）: 受け側で見て最後の到着から ${sg:-?} ms、受信部の判定 ${rd:-?} ms（期待 900〜1600）、最終状態 $(kv "video${STOP_CH}.state_final" "$s")"
+        echo "    最後のタイル: $(kv "ch${STOP_CH}.tile_final" "$c")（期待 nosignal）"
+    } | tee -a "${d}/judge.txt"
+    [ "$(kv "ch${STOP_CH}.stale_events" "$c")" = 1 ] && num_ok "$sd" ">= ${HOLD_MS} && x <= 250" &&
+        [ "$(kv "ch${STOP_CH}.tile_final" "$c")" = nosignal ] || ok3=0
+    [ "$(kv "ch${STOP_CH}.sig_nosignal_events" "$c")" = 1 ] && num_ok "$sg" ">= 900 && x <= 1600" &&
+        num_ok "$rd" ">= 900 && x <= 1600" || ok4=0
+    # 2 つの判断は独立（AC-CMP-08）: 保持不可が先に、信号なしが後に来る
+    if [ "$ok3" -eq 1 ] && [ "$ok4" -eq 1 ] && ! num_ok "$sd" "< ${sg}"; then
+        ok3=0; ok4=0
+        echo "    FAIL: 保持不可（${sd} ms）が信号なし（${sg} ms）より後になった（AC-CMP-08）" | tee -a "${d}/judge.txt"
+    fi
+    # 止めた 2.5 秒後の状態 JSON（止めた系統は信号なし、他は受信中）
+    st_spec=""
+    for k in 1 2 3 4; do
+        if [ "$k" -le "$n" ]; then
+            if [ "$k" = "$STOP_CH" ]; then st_spec+="${k}:active:no_signal:${VSDP[$k]}:${VPORT[$k]};"
+            else st_spec+="${k}:active:receiving:${VSDP[$k]}:${VPORT[$k]};"; fi
+        else
+            st_spec+="${k}:unconfigured:-:-:-;"
+        fi
+    done
+    echo "  止めた 2.5 秒後の状態 JSON（status-after-stop.json）:" | tee -a "${d}/judge.txt"
+    check_status "${d}/status-after-stop.json" "${st_spec%;}" | sed 's/^/  /' | tee -a "${d}/judge.txt"
+    [ "${PIPESTATUS[0]}" -eq 0 ] || { ok2=0; ok4=0; }
+    [ "$ok2" -eq 1 ] && F_C2=PASS
+    [ "$ok3" -eq 1 ] && F_C3=PASS
+    [ "$ok4" -eq 1 ] && F_C4=PASS
+    F_NOTE="${note:-映像 ${n} 系統で系統${STOP_CH} を停止: 保持不可 ${sd:-?} ms、信号なし ${sg:-?} ms（受信部 ${rd:-?} ms）}"
+    say "  F: 確認2 ${F_C2}／確認3 ${F_C3}／確認4 ${F_C4}"
+}
+
+# --- B: 不正な SDP を混ぜて起動する ---------------------------------------------
+run_badsdp() {
+    local d="${OUT}/B" s c k ok=1 exp missing
+    missing="${d}/does-not-exist.sdp"
+    RX_V=(); TX_V=()
+    RX_V[1]="${SAMPLES}/${VSDP[1]}"; TX_V[1]="${SAMPLES}/${VSDP[1]}"
+    RX_V[2]="${SAMPLES}/${VSDP[2]}"; TX_V[2]="${SAMPLES}/${VSDP[2]}"
+    RX_V[3]="${SAMPLES}/ng-video-rgb.sdp"
+    RX_V[4]="$missing"
+    hr
+    say "B: 系統1・2 は正しい SDP、系統3 は対応範囲外（ng-video-rgb.sdp）、系統4 は存在しないファイル。送信は系統1・2 と音声"
+    mkdir -p "$d"
+    run_case B "" "1,2,3,4"
+    s="${d}/summary.txt"; c="${d}/consumer.txt"
+    : >"${d}/judge.txt"
+    B_C5=FAIL
+    if [ "$CASE_RX_STARTED" -ne 1 ]; then
+        B_NOTE="不正な SDP を含めると受信部が起動しなかった"
+        say "  B: FAIL（${B_NOTE}）"
+        return
+    fi
+    if [ ! -s "$s" ] || [ ! -s "$c" ]; then
+        B_NOTE="受信部または受け側の集計が無い（${d}）"
+        say "  B: FAIL（${B_NOTE}）"
+        return
+    fi
+    for k in 1 2; do
+        judge_rx_video "$s" "$k" "$RUN_S" "${d}/judge.txt"; [ "$JR" = PASS ] || ok=0
+        exp=$(kv "video${k}.expected_rate" "$s")
+        judge_con_video "$c" "$k" "${exp:-59.94}" "${d}/judge.txt"; [ "$JC" = PASS ] || ok=0
+    done
+    judge_audio "$s" "$c" "${d}/judge.txt"; [ "$JA" = PASS ] || ok=0
+    {
+        for k in 3 4; do
+            echo "  系統${k}: 受信部 config_state=$(kv "video${k}.config_state" "$s")、理由「$(kv "video${k}.reason" "$s")」／受け側のタイル $(kv "ch${k}.tile_final" "$c")（映像 $(kv "ch${k}.fields" "$c") 枚）"
+            grep -m1 "映像 系統${k}: SDP 拒否" "${d}/receiver.log" | sed 's/^/    ログ: /'
+        done
+        echo "  受信部の結果: receiver.result=$(kv receiver.result "$s")、終了コード ${CASE_RX_RC}（期待 2＝拒否した SDP がある）"
+    } | tee -a "${d}/judge.txt"
+    for k in 3 4; do
+        [ "$(kv "video${k}.config_state" "$s")" = rejected ] && [ -n "$(kv "video${k}.reason" "$s")" ] &&
+            [ "$(kv "ch${k}.tile_final" "$c")" = rejected ] && [ "$(kv "ch${k}.fields" "$c")" = 0 ] &&
+            grep -q "映像 系統${k}: SDP 拒否" "${d}/receiver.log" || ok=0
+    done
+    [ "$(kv receiver.result "$s")" = 2 ] && [ "$CASE_RX_RC" = 2 ] || ok=0
+    echo "  受信中の状態 JSON（status-running.json）:" | tee -a "${d}/judge.txt"
+    check_status "${d}/status-running.json" \
+        "1:active:receiving:${VSDP[1]}:${VPORT[1]};2:active:receiving:${VSDP[2]}:${VPORT[2]};3:rejected:rejected:ng-video-rgb.sdp:-;4:rejected:rejected:-:-" |
+        sed 's/^/  /' | tee -a "${d}/judge.txt"
+    [ "${PIPESTATUS[0]}" -eq 0 ] || ok=0
+    [ "$ok" -eq 1 ] && B_C5=PASS
+    B_NOTE="系統3（RGB）・系統4（ファイルなし）を拒否し、系統1・2 と音声は受信"
+    say "  B: 確認5 ${B_C5}"
+}
+
+# --- 確認1: 系統番号の一貫性（設定・ログ・統計・共有メモリ・送信側の画素） ----------
+check_channels() { # $1=P の系統数
+    local n="$1" d="${OUT}/P${1}" s c k ok=1 spec=""
+    s="${d}/summary.txt"; c="${d}/consumer.txt"
+    : >"${d}/channels.txt"
+    for k in $(seq 1 "$n"); do
+        local f=() sdp
+        sdp=$(kv "video${k}.sdp" "$s")
+        [ "${sdp##*/}" = "${VSDP[$k]}" ] || f+=("summary の video${k}.sdp=${sdp##*/}")
+        [ "$(kv "video${k}.sdp.a.udp_port" "$s")" = "${VPORT[$k]}" ] || f+=("summary の video${k}.sdp.a.udp_port=$(kv "video${k}.sdp.a.udp_port" "$s")")
+        [ "$(kv "video${k}.channel" "$s")" = "$k" ] || f+=("summary の video${k}.channel=$(kv "video${k}.channel" "$s")")
+        grep -q "映像 系統${k}: 受信を有効化（${VSDP[$k]}、" "${d}/receiver.log" || f+=("receiver.log に「映像 系統${k}: 受信を有効化（${VSDP[$k]}、…」が無い")
+        grep -q "\"channel\":${k}," "${d}/stats.jsonl" || f+=("stats.jsonl に \"channel\":${k} の行が無い")
+        [ "$(kv "ch${k}.header_channel" "$c")" = "$k" ] || f+=("共有メモリ ${IPC_PREFIX}-video${k} のヘッダの系統番号 $(kv "ch${k}.header_channel" "$c")")
+        [ "$(kv "ch${k}.slot_channel_errors" "$c")" = 0 ] || f+=("共有メモリのスロットの系統番号の不一致 $(kv "ch${k}.slot_channel_errors" "$c")")
+        num_ok "$(kv "ch${k}.tag_ok" "$c")" "> 0" && [ "$(kv "ch${k}.tag_channel_errors" "$c")" = 0 ] ||
+            f+=("送信側が画素に書いた系統番号: 一致 $(kv "ch${k}.tag_ok" "$c")／不一致 $(kv "ch${k}.tag_channel_errors" "$c")")
+        grep -q "^tx.video${k}.sdp=.*/${VSDP[$k]}\$" "${d}/tx.log" || f+=("tx.log の tx.video${k}.sdp が ${VSDP[$k]} でない")
+        if [ ${#f[@]} -eq 0 ]; then
+            echo "  系統${k}: OK  設定 --video${k}-sdp ${VSDP[$k]}（:${VPORT[$k]}）＝ログ＝summary＝stats.jsonl＝/dev/shm/${IPC_PREFIX}-video${k}（ヘッダ・スロット）＝送信側の画素の系統番号 ${k}（$(kv "ch${k}.tag_ok" "$c") 枚）"
+        else
+            ok=0
+            echo "  系統${k}: NG"; for x in "${f[@]}"; do echo "    NG: $x"; done
+        fi
+        spec+="${k}:active:receiving:${VSDP[$k]}:${VPORT[$k]};"
+    done >>"${d}/channels.txt"
+    for k in $(seq $(( n + 1 )) 4); do spec+="${k}:unconfigured:-:-:-;"; done
+    {
+        echo "  状態 JSON（status-running.json）:"
+        check_status "${d}/status-running.json" "${spec%;}" | sed 's/^/  /'
+    } >>"${d}/channels.txt"
+    grep -q '^  *NG' "${d}/channels.txt" && ok=0
+    cat "${d}/channels.txt"
+    [ "$ok" -eq 1 ] && C1=PASS || C1=FAIL
+}
+
+C1=未実施; C6=未実施; F_C2=未実施; F_C3=未実施; F_C4=未実施; B_C5=未実施
+F_NOTE=""; B_NOTE=""; FN_USED=""
+for sc in $SCENARIOS; do
+    case "$sc" in
+        P)
+            for n in $STAGES; do
+                case "$n" in 1|2|3|4) run_stage "$n" ;; *) say "STAGES の ${n} は飛ばします（1〜4）。" ;; esac
+            done
+            ;;
+        F)
+            if [ "$FAULT_N" = auto ]; then
+                if [ -n "$LAST_P" ]; then
+                    FN_USED=$MAX_OK
+                    if [ "$FN_USED" -lt 2 ]; then
+                        FN_USED=2
+                        say "注意: P で 2 系統以上が成立しなかったため、F は 2 系統で行います（性能の不足による欠けを含みうる）。"
+                    fi
+                else
+                    FN_USED=4
+                fi
+            else
+                FN_USED=$FAULT_N
+            fi
+            if [ "$STOP_CH" -gt "$FN_USED" ]; then
+                say "F: STOP_CH=${STOP_CH} が系統数 ${FN_USED} を超えるため飛ばします。"
+            else
+                run_fault "$FN_USED"
+            fi
+            ;;
+        B) run_badsdp ;;
+        *) say "不明な試験 ${sc} は飛ばします。" ;;
+    esac
+done
+
+# 確認1・確認6 は P で最後に（最も多い系統数で）動いた段の結果から
+if [ -n "$LAST_P" ]; then
+    hr
+    say "確認1: 系統番号の一貫性（P${LAST_P}）"
+    check_channels "$LAST_P"
+    C6=PASS
+    for k in $(seq 1 "$LAST_P"); do
+        judge_con_video "${OUT}/P${LAST_P}/consumer.txt" "$k" 59.94 /dev/null >/dev/null
+        [ "$JC_SEQ" = PASS ] || C6=FAIL
+    done
+fi
+
+cleanup  # hugepages と共有メモリをここで戻す（EXIT でも呼ばれる）
+
+# -----------------------------------------------------------------------------
+# 7) 判定のまとめ
+# -----------------------------------------------------------------------------
+{
+    hr
+    say " 判定（ステップ1b の確認項目）"
+    hr
+    say "単体試験（SDP、共有メモリ）                           : ${RESULT[U]}  ${REASON[U]}"
+    say "確認1 系統番号の一貫性（設定・ログ・統計・共有メモリ）: ${C1}  P${LAST_P:-?} の結果（${OUT}/P${LAST_P:-?}/channels.txt）"
+    say "確認2 1 系統の送信停止で他の系統が受信を続ける        : ${F_C2}  ${F_NOTE}"
+    say "確認3 停止した系統を約 200ms で「保持不可」と判断     : ${F_C3}  受け側（FR-CMP-12、AC-CMP-08）"
+    say "確認4 同じ操作で約 1 秒後に「信号なし」               : ${F_C4}  受信部の状態表示（FR-GUI-11）"
+    say "確認5 不正な SDP が 1 つあっても他の系統は起動        : ${B_C5}  ${B_NOTE}"
+    say "確認6 第1／第2が交互・rtp_timestamp が単調増加        : ${C6}  受け側で全系統（P${LAST_P:-?}）"
+    hr
+    say " 性能（VM のループバック、kernel socket。4 系統が成立しなくても実装の誤りではない）"
+    for n in $STAGES; do
+        [ -n "${STAGE_RES[$n]:-}" ] || continue
+        say "  映像 ${n} 系統＋音声: ${STAGE_RES[$n]}  ${STAGE_NOTE[$n]}"
+        [ -s "${OUT}/P${n}/cpu.txt" ] &&
+            say "      CPU: 受信部 $(kv cpu.receiver_pct "${OUT}/P${n}/cpu.txt")%、送信 $(kv cpu.tx_pct "${OUT}/P${n}/cpu.txt")%、受け側 $(kv cpu.consumer_pct "${OUT}/P${n}/cpu.txt")%、全体 $(kv cpu.system_busy_pct "${OUT}/P${n}/cpu.txt")%（${NCPU} CPU）、steal $(kv cpu.steal_pct "${OUT}/P${n}/cpu.txt")%"
+        for k in $(seq 1 "$n"); do
+            s="${OUT}/P${n}/summary.txt"
+            [ -s "$s" ] || continue
+            say "      系統${k}: $(kv "video${k}.rate_fps" "$s")/s、欠け $(kv "video${k}.incomplete" "$s")/$(kv "video${k}.fields" "$s")、パケット損失 $(kv "video${k}.mtl.a.lost" "$s")、MTL の取り出し失敗 $(kv "video${k}.mtl.slot_get_frame_fail" "$s")、複写 平均 $(kv "video${k}.ipc.copy_ms_avg" "$s") ms"
+        done
+    done
+    say "  成立した最大の系統数: ${MAX_OK}（STAGES=\"${STAGES}\"）"
+    hr
+    say "各試験の詳細: ${OUT}/{P*,F,B}/judge.txt、receiver.log、tx.log、consumer.log、consumer-events.txt、summary.txt、consumer.txt、status*.json、stats.jsonl、cpu.txt"
+} | tee "${OUT}/report.txt"
+
+say "保存先: ${OUT}"
+
+FAILS=0
+for x in "${RESULT[U]}" "$C1" "$F_C2" "$F_C3" "$F_C4" "$B_C5" "$C6"; do
+    [ "$x" = FAIL ] && FAILS=$((FAILS + 1))
+done
+[ "$FAILS" -eq 0 ] && exit 0 || exit 1

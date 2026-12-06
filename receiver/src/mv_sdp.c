@@ -700,7 +700,7 @@ static void check_video(const struct mv_sdp_media* m, struct mv_stream* st, stru
     V_ERR(v, "sampling=%s は対応範囲外（YCbCr-4:2:2 のみ。IF-VID-03）", m->sampling);
   if (m->depth && m->depth != 8 && m->depth != 10 && m->depth != 12)
     V_ERR(v, "depth=%u は対応範囲外（8／10／12bit。基本は 10bit。IF-VID-03）", m->depth);
-  if (m->segmented) V_ERR(v, "segmented（PsF）は対応範囲外");
+  if (m->segmented) V_ERR(v, "segmented（PsF）は対応範囲外（OUT-23）");
   if (m->interlace && m->height && (m->height % 2))
     V_ERR(v, "interlace なのに height=%u が奇数", m->height);
 
@@ -857,7 +857,7 @@ static void compare_format(const struct mv_sdp_media* a, const struct mv_sdp_med
                  mv_ptime_normalize_us(b->has_ptime ? b->ptime_ms : 1.0),
              "ptime");
   }
-  if (what[0]) V_ERR(v, "A系と B系でフォーマットが異なる（%s）。ST2022-7 のマージができない", what);
+  if (what[0]) V_ERR(v, "A系と B系でフォーマットが異なる（%s）。ST2022-7 のマージができない（FR-VID-09）", what);
   if (a->pt != b->pt)
     V_WARN(v, "A系と B系でペイロードタイプが異なる（%d／%d）。ペイロードタイプの検査を行わずに受信する",
            a->pt, b->pt);

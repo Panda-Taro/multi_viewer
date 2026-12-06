@@ -1,86 +1,191 @@
-# receiver ― ST 2110 受信部（ステップ1a）
+# receiver ― ST 2110 受信部（ステップ1a・1b）
 
-映像 1 系統（ST 2110-20）と音声 1 系統（ST 2110-30）を、ST 2022-7 の A 系／B 系で受信する単体プロセス `mv-receiver` です。MTL のパイプライン API（`st20p`／`st30p`）を直接使います（要件定義書 付録B）。
+映像 4 系統（ST 2110-20、系統 1〜4）と音声 1 系統（ST 2110-30）を、ST 2022-7 の A 系／B 系で受信する単体プロセス `mv-receiver` です。MTL のパイプライン API（`st20p`／`st30p`）を直接使います（要件定義書 付録B）。
 
-ステップ1a の範囲は受信の中核だけです。4 系統への拡張、合成部への受け渡し（IPC）、合成・エンコード、NMOS、REST API、WebGUI、設定ストア、systemd ユニットは後続のステップで実装します。受信したフィールドは内部のコールバック（`mv_rx_set_field_cb`）に渡します。1b では、ここに合成部への受け渡しをつなぎます。
+- **ステップ1a**: 受信の中核（SDP の解釈、受信、ST 2022-7、受信状態、統計）
+- **ステップ1b**: 4 系統化、**合成部への受け渡し（共有メモリ）**、**状態と統計の公開（JSON）**、検証用の受け側 `mv-ipc-consumer`
+
+合成・エンコード（ステップ2）、NMOS（ステップ4）、REST API・WebGUI・設定ストア（ステップ4・5）、systemd ユニット（ステップ7）は後続のステップで実装します。
 
 ## ファイル
 
 | パス | 内容 |
 |---|---|
 | `src/mv_sdp.[ch]` | SDP の解釈と受理判定（libc のみ。MTL 不要） |
-| `src/mv_rx.[ch]` | 受信の中核（MTL の初期化、st20p／st30p、受信状態、統計、コールバック） |
+| `src/mv_rx.[ch]` | 受信の中核（MTL の初期化、系統ごとの st20p、st30p、受信状態、統計、状態 JSON） |
+| `src/mv_ipc.[ch]` | **受信部 → 合成部の共有メモリ**（配置の取り決め、書き手・読み手の関数。libc のみ） |
 | `src/mv_netvsc_guard.[ch]` | Hyper-V 上で MTL を初期化する前の安全確認（付録F-4） |
-| `src/main.c` | `mv-receiver`（設定の読み込み、SDP の検証、観察用のコールバック） |
+| `src/main.c` | `mv-receiver`（設定の読み込み、系統ごとの SDP の検証、観察用のコールバック） |
 | `tools/mv-sdp-check.c` | `mv-sdp-check`（SDP の解釈と受理判定だけを行う。MTL 不要） |
+| `tools/mv-ipc-consumer.c` | `mv-ipc-consumer`（共有メモリを合成部と同じ読み方で読む検証用の受け側。MTL 不要） |
 | `tests/test_sdp.c` | SDP の単体試験（MTL 不要） |
-| `tests/samples/` | 試験用 SDP（付録F の再構成、表記のゆれ、拒否されるべきもの、VM のループバック用）。一覧は同ディレクトリの README |
+| `tests/test_ipc.c` | 共有メモリの単体試験（seqlock、epoch、状態、2 スレッドでの読み書き。MTL 不要） |
+| `tests/samples/` | 試験用 SDP。一覧は同ディレクトリの README |
 
 ## ビルド
 
 ```bash
-make -C receiver test                    # SDP の単体試験（MTL 不要）
-make -C receiver sdp-check               # mv-sdp-check（MTL 不要）
+make -C receiver test                    # SDP と共有メモリの単体試験（MTL 不要）
+make -C receiver sdp-check consumer      # mv-sdp-check、mv-ipc-consumer（MTL 不要）
 make -C receiver receiver \
      PKG_CONFIG_PATH=... RPATH_FLAGS=... # mv-receiver（pkg-config mtl を使う）
 ```
 
-VM での検証では `setup/mtl-loopback/run-receiver-loopback.sh` が `/opt/multiviewer-verify/receiver-loopback/` にビルドします（手順は [SETUP.md](../SETUP.md) の「ステップ1a」）。
+VM での検証では `setup/mtl-loopback/run-receiver-1b-loopback.sh` が `/opt/multiviewer-verify/receiver-1b/` にビルドします（手順は [SETUP.md](../SETUP.md) の「ステップ1b」）。
 
 ## 起動
 
 ```bash
-sudo mv-receiver --video-sdp video.sdp --audio-sdp audio.sdp \
+sudo mv-receiver \
+     --video1-sdp cam1.sdp --video2-sdp cam2.sdp --video3-sdp cam3.sdp --video4-sdp cam4.sdp \
+     --audio-sdp audio.sdp \
      --port-a native_af_xdp:enp1s0f0 --port-b native_af_xdp:enp1s0f1 \
+     --status-json /run/multiviewer/receiver-status.json \
      --stats-interval 5 --stats-json stats.jsonl --summary summary.txt
 ```
 
-- **系統（A／B）は SDP の `a=group:DUP` で決めます**（`FR-VID-07`③）。mid が `PRIMARY`／`SECONDARY`（大文字小文字を問わない）ならその名前で、それ以外なら行の並びで決めます。`a=group:DUP` が無ければ A 系だけの 1 系統です
+- **系統番号 1〜4 は固定です**（`FR-VID-06`）。`--videoN-sdp` の N が、ログ・統計・状態 JSON・共有メモリの名前（`<prefix>-videoN`）・観察用の CSV のすべてで同じ系統を指します。`--video-sdp` は `--video1-sdp` と同じです（1a との互換）
+- **系統ごとに独立しています。** SDP が無い系統は「未設定」、読めない・対応範囲外の系統は「SDP 拒否」、受信セッションを作れなかった系統は「受信開始の失敗」として、残りの系統で受信を始めます（`FR-VID-03`、`FR-PTP-07` と同じ方針）。どれも理由をログ・状態 JSON・共有メモリに残します
+- **系統ごとに有効／無効を切り替えられます**（`--videoN-enabled off`、`--audio-enabled off`。実行中の切り替えは `mv_rx_set_enabled()`。ステップ4 で NMOS の activate／deactivate をつなぐ先）。検証用に `--disable-at CH:SEC`／`--enable-at CH:SEC` があります
+- **A 系／B 系は SDP の `a=group:DUP` で決めます**（`FR-VID-07`③）。A 系と B 系のフォーマットが異なる SDP は拒否します（`FR-VID-09`）
 - **SSM の Join は系統ごとに、その系統の `a=source-filter` の source IP で行います**（付録F-3 の 7）
-- **バックエンドはポート名で切り替えます**（`CON-HW-04`）。`kernel:<if>` は kernel socket（VM の検証用）、`native_af_xdp:<if>` は AF_XDP（本番）、PCI アドレスは DPDK（`--sip-a` 等で IP の指定が必要）です
-- `--port-b` を省略すると A 系だけを受信します（冗長なし）。A 系と B 系に同じポート名は指定できません（MTL がセッションの 2 ポートをポート名で対応付けるため）
+- **バックエンドはポート名で切り替えます**（`CON-HW-04`）。`kernel:<if>` は kernel socket（VM の検証用）、`native_af_xdp:<if>` は AF_XDP（本番）、PCI アドレスは DPDK です。MTL の受信キューは、ポートごとに 5 本（映像 4＋音声 1）を確保します
 - `--check-sdp` は SDP を解釈・検証した結果だけを出して終了します（MTL を初期化しません）。`--preflight` は安全確認までで終了します
 
 設定はコマンドラインの代わりに設定ファイルでも与えられます（キーはオプション名から `--` を除いたもの。コマンドラインが優先）。
 
 ```ini
 # receiver.conf
-video-sdp = /path/to/video.sdp
+video1-sdp = /path/to/cam1.sdp
+video2-sdp = /path/to/cam2.sdp
+video3-enabled = off
 audio-sdp = /path/to/audio.sdp
 port-a = native_af_xdp:enp1s0f0
 port-b = native_af_xdp:enp1s0f1
-stats-interval = 5
-summary = /path/to/summary.txt
+status-json = /run/multiviewer/receiver-status.json
 ```
 
-```bash
-sudo mv-receiver --config receiver.conf
+オプションの一覧は `mv-receiver --help` で表示します。終了コードは 0＝設定した系統がすべて受信を開始できた、1＝引数・設定の誤り等、2＝拒否した SDP がある（他の系統は受信した）、3＝安全確認で中止・MTL の初期化に失敗・受信を開始できなかった系統がある です。
+
+## 合成部への受け渡し（共有メモリ）
+
+取り決めの本体は [src/mv_ipc.h](src/mv_ipc.h) です（配置は `_Static_assert` で固定）。合成部（ステップ2）は `mv_ipc.c` をそのまま使うか、同じ配置を読みます。
+
+### 方式と、その理由
+
+| 決めたこと | 理由 |
+|---|---|
+| **POSIX 共有メモリ**（`/dev/shm/<prefix>-video1`〜`4`、`<prefix>-audio`。prefix の既定は `multiviewer`） | 受信部と合成部を別プロセスにしたまま（受信部は MTL と hugepages を持つ。合成部の不具合で受信を止めない）、画素を複写せずに渡せる。1 フィールド 2,592,000 バイト × 59.94 × 4 系統 ≒ 621MB/s を、ソケットやパイプで送ると複写が 2 回増える |
+| **受信部は起動時に 5 つすべてを作る**（未設定・無効の系統も） | 合成部は系統の状態（未設定／無効／SDP 拒否／受信開始の失敗／有効）もここから読み、`FR-CMP-11` のタイル表示を決められる。系統番号は名前で固定（`FR-VID-06`） |
+| **プル型**: 合成部は自分の 59.94Hz の時計で、その時点の最新を取りにいく（`latest_seq`） | `FR-CMP-11`（到着に駆動されない）、付録B。受信部は合成部を待たない。合成部が遅れても受信は止まらない |
+| **系統ごとに 4 スロットのリング**、容量は受理しうる最大の 1 枚（1080p 4:2:2 10bit＝5,184,000 バイト）で固定 | 書き手が書いている 1 枚、読み手が読んでいる 1 枚、最新の 1 枚に余裕 1 枚。リングが短いほど古い絵が残らない（低遅延、最小バッファ）。SDP が変わってもオブジェクトを作り直さない |
+| **ロックを持たない seqlock**。書き手は系統ごとに 1 スレッドだけ。読み手は共有メモリに一切書かない（`O_RDONLY`／`PROT_READ`） | 合成部が止まっても落ちても、受信部は待たされない・壊されない。読み手の数に制限がない（検証用の受け側と合成部を同時に動かせる） |
+| **受信部での複写は 1 回**（MTL のフレーム → スロット）。読み手はスロットを直接読む | MTL のフレームは `put_frame` で返す必要があり、合成部の都合で MTL のバッファを持ち続けられないため。複写の時間は統計に出す（`ipc.copy_ms_avg／max`） |
+| **時刻は `CLOCK_MONOTONIC`**（`arrival_mono_ns`） | 同じホストの別プロセスで直接比べられる。合成部は自分の時計と比べて「最後の到着からの経過」を求め、**200ms（`FR-CMP-12`）を超えたらタイルを黒＋「信号なし」にする**。PTP の時刻ではないので、PTP が未ロックでも成り立つ（`FR-PTP-07`） |
+| **受信状態（`sig`、`FR-GUI-11`、約 1 秒）は別の値として置く** | ダッシュボード用の判定でヒステリシスを持つ。**タイルを黒にする判断には使わない**（`AC-CMP-08`: 2 つの時間は独立） |
+| **`epoch` と `heartbeat_mono_ns`** | 受信部の再起動を読み手が知る（epoch が変わったら通し番号を振り直す）。heartbeat が 1 秒より古ければ受信部が止まっている（`mv_ipc_mark_stopped()` で 0 にもする） |
+
+### 1 フィールドあたりの情報（`struct mv_ipc_video_slot`）
+
+画素（伝送形式のまま。1080i なら RFC 4175 pgroup BE、540 ライン、linesize 4,800、2,592,000 バイト）、`second_field`（`FR-CMP-08`）、`rtp_timestamp`、`arrival_mono_ns`／`arrival_real_ns`、MTL の受信時刻、`complete`（欠けたものも渡す。扱いは合成部が決める）、系統番号、形式（width、全体の height、この 1 枚のライン数、linesize、data_size、interlaced、depth、レート）、採用したパケット数（A／B 別）。
+
+### 合成部の読み方（例）
+
+```c
+struct mv_ipc_map m;
+mv_ipc_open_reader(&m, "multiviewer", 2, err, sizeof err);   /* 系統2 */
+const struct mv_ipc_video_header* h = mv_ipc_vh(&m);
+/* 59.94Hz の周期ごとに */
+uint64_t seq = atomic_load_explicit(&h->latest_seq, memory_order_acquire);
+struct mv_ipc_video_slot meta; const uint8_t* px;
+if (seq && mv_ipc_video_read(h, seq, &meta, &px) == 0) {
+    /* px から縮小してタイルへ書く */
+    if (!mv_ipc_video_still_valid(h, seq)) { /* 途中で上書きされた。この周期は前のタイルのまま */ }
+}
+/* タイルの判断: ch_state が ACTIVE 以外 → 黒＋状態の文字（FR-CMP-11）
+ *              最後の到着から 200ms 超 → 黒＋「信号なし」（FR-CMP-12） */
 ```
 
-オプションの一覧は `mv-receiver --help` で表示します。終了コードは 0＝正常、1＝引数・設定の誤り等、2＝SDP を拒否、3＝安全確認で中止または MTL の初期化・セッション作成に失敗 です。
+最新の 1 枚だけを使ってよく、読み飛ばしは正常です（受け側の都合で古い絵を出さないため）。完全な例は [tools/mv-ipc-consumer.c](tools/mv-ipc-consumer.c) です。
 
-## 出力
+### 音声
+
+`<prefix>-audio` に 64 スロットのリング。1 スロットは st30p の 1 フレーム（既定 10ms）で、最大 960 サンプル × 2ch（S32、インターリーブ、左詰め）。先頭 1ch／2ch だけを置きます（`FR-AUD-04`）。長いフレームは分けて置きます。読み手は通し番号順に読み、新しいブロックが来なければ無音にします（直前のバッファを繰り返さない。`FR-CMP-11` の注記）。
+
+### 権限と後片付け
+
+作るときの権限は既定 0640（`--ipc-mode`）。合成部を受信部と同じグループで動かす想定です。受信部は終了時にオブジェクトを残します（合成部が開いたまま読み続けられるように。次の起動で使い回す）。`--ipc-unlink` で終了時に消します（検証用）。`/dev/shm` は tmpfs のため、再起動で消えます。
+
+## 状態と統計の公開（`--status-json`）
+
+ステップ4（NMOS、REST API）・ステップ5（WebGUI）が読む現在値です。**一時ファイルに書いてから rename で置き換える**ので、読み手が書きかけを読むことはありません。状態が変わったときは即時、それ以外は `--status-interval-ms`（既定 1000ms）ごとに書き換えます。終了時は `"running":false` で書きます。
+
+```json
+{"schema":"multiviewer.receiver.status","version":1,"running":true,"pid":1234,
+ "epoch":"…","updated_at":"2026-12-06T10:00:00+0900","updated_mono_ns":…,"uptime_s":12.3,"no_signal_ms":1000,
+ "ipc":{"enabled":true,"prefix":"multiviewer","video_slots":4,"audio_slots":64},
+ "video":[
+  {"channel":1,"config_state":"active","config_state_ja":"有効","enabled":true,
+   "state":"receiving","state_ja":"受信中","reason":null,
+   "sdp":{"file":"/…/cam1.sdp","accepted":true,"session_name":"…","format":{…},"legs":{"a":{…},"b":{…}}},
+   "receive":{"legs_used":["a","b"],"legs":{"a":{"state":"receiving","packets":…,"lost_packets":…},…},
+              "post_merge":{…},"fields":…,"rate_fps":59.94,"last_field_age_ms":4.1,…},
+   "path_diff":{"available":false,"reason":"…"},"adoption":{…},
+   "ipc":{"object":"/multiviewer-video1","published":…,"latest_seq":…,"copy_ms_avg":…,"copy_ms_max":…}},
+  … 系統 2〜4（常に 4 つ。配列の位置＝系統番号−1）
+ ],
+ "audio":{…}}
+```
+
+| 値 | 意味 |
+|---|---|
+| `config_state` | `unconfigured`（未設定）／`disabled`（無効）／`rejected`（SDP 拒否）／`failed`（受信開始の失敗）／`active`（有効） |
+| `state` | ダッシュボードの表示（`FR-GUI-11`）。`active` のときは `waiting`／`receiving`／`no_signal`／`mismatch`、それ以外は `config_state` と同じ |
+| `reason` | `rejected`／`failed` の理由（日本語） |
+| `path_diff`、`adoption` | MTL から取れない場合は推定せず `"available":false` と理由（`FR-CHK-25` と同じ方針） |
+| `updated_mono_ns` | 書いた時刻（`CLOCK_MONOTONIC`）。読み手は自分の時計と比べて、受信部が止まっていないか（数秒以上古くないか）を判断できる |
+
+ステップ4・5 の読み方: ファイルを開いて JSON として読むだけです（rename による置き換えなので、開いたファイルは常に完全）。`schema` と `version` を確かめ、`video[N-1]` を系統 N として扱います。未知のキーは無視してください（版を上げずに値を足すことがあります）。置き場所は `--status-json` で指定します（本番の置き場所はステップ7 で決めます）。
+
+`--stats-json` は履歴（JSON Lines、出来事と一定間隔の統計。各行に `"channel":N`）、`--summary` は終了時の集計（`key=value`、`videoN.*`／`audio.*`。検証スクリプトが判定に使う）です。
+
+## その他の出力
 
 | 出力 | 内容 |
 |---|---|
-| 標準出力 | SDP の解釈結果と判定、受信状態の変化（出来事）、一定間隔の統計 |
-| `--stats-json` | 出来事と統計の JSON Lines（`type` が `event`／`video`／`audio`） |
-| `--summary` | 終了時の集計（`key=value`。検証スクリプトが判定に使う） |
-| `--field-log` | フィールド 1 枚ごとの記録（CSV） |
-| `--dump-dir` | 受信したフィールドを伝送形式（RFC 4175 pgroup）のまま保存（`--dump-fields` 枚） |
+| 標準出力 | SDP の解釈結果と判定、系統の一覧、出来事（受信状態の変化、系統の有効化・拒否・失敗）、一定間隔の統計 |
+| `--field-log` | フィールド 1 枚ごとの記録（CSV、先頭の列が系統番号） |
+| `--dump-dir` | 受信したフィールドを伝送形式のまま保存（`ch<N>_field_…`、系統ごとに `--dump-fields` 枚） |
 
-MTL から取れない値は推定せず「取得不可」と理由を出します（`FR-CHK-25` と同じ方針）。
+## mv-ipc-consumer（検証用の受け側）
 
-## 要件との対応（ステップ1a）
+合成部と同じ読み方（自分の 59.94Hz の時計、最新を取りにいく、共有メモリに書かない）で読み、次を記録します。合成はしません。
+
+- 系統ごとに `second_field` が交互か、`rtp_timestamp` が単調に増えるか（`FR-CMP-08`）
+- 最後の到着から `--hold-ms`（既定 200）を超えた系統を「保持不可」と判断した時点と、その時の経過（`FR-CMP-12`）
+- 受信部の状態表示（`sig`）が「信号なし」に変わった時点（`FR-GUI-11`。上と独立に動くこと、`AC-CMP-08`）
+- 系統番号の一貫性（共有メモリの名前・ヘッダ・スロット・送信プログラムが画素に書いた系統番号）
+- 到着から取り出しまでの遅れ、読んでいる間の上書き、取り出しが間に合わず読めなかった枚数
+
+```bash
+mv-ipc-consumer --prefix multiviewer --channels 1,2,3,4 --duration 30 --summary consumer.txt --events events.txt
+```
+
+## 要件との対応
 
 | 機能 | 要件 ID |
 |---|---|
 | SDP の解釈（GPM／BPM、interlace のフィールドレート、ptime の方言、L16／L24、先頭 1／2ch、recvonly の無視、DUP による A／B、ts-refclk を判断に使わない） | `IF-VID-06`、`IF-VID-07`、`IF-AUD-01`、`IF-AUD-03`〜`05`、`FR-VID-07`、`FR-VID-08`、`FR-AUD-04` |
-| 対応範囲外の SDP を理由つきで拒否 | `FR-VID-03`、`IF-VID-01`〜`05`、`IF-AUD-01`〜`02` |
+| 対応範囲外の SDP を理由つきで拒否（A／B のフォーマット不一致、PsF を含む） | `FR-VID-03`、`FR-VID-09`、`OUT-23`、`IF-VID-01`〜`05`、`IF-AUD-01`〜`02` |
+| 映像 4 系統＋音声 1 系統、系統番号の固定 | `FR-VID-01`、`FR-VID-06`、`FR-CMP-06`（配置の素地） |
+| 系統ごとの独立（拒否・失敗・信号断が他の系統を止めない）、有効／無効 | `FR-VID-03`、`FR-GUI-11`、`FR-PTP-07`（同じ方針） |
 | 系統ごとの SSM の Join | 付録F-3 の 7、`IF-VID-04` |
-| フィールド単位の受信（`st_frame_data_height()`） | `FR-CMP-01`、`FR-CMP-08`、付録B、付録F-5 |
+| フィールド単位の受信（`st_frame_data_height()`）と受け渡し（second_field、rtp_timestamp、到着時刻） | `FR-CMP-01`、`FR-CMP-08`、`FR-CMP-09`、付録B、付録F-5 |
+| プル型の受け渡し、低遅延・最小バッファ・複写 1 回。4 系統を常に公開するため、合成部は表示モードを切り替えても受信部に触れない | `FR-CMP-11`、`NFR-PER-03`、付録B |
+| 1 枚ごとの形式（4 系統のフォーマット不一致の検出は合成部が行う） | `FR-VID-04`（素地）、`FR-CMP-09` |
+| 保持上限の判断に使う到着時刻、状態表示と独立した受信状態 | `FR-CMP-12`、`FR-GUI-11`、`AC-CMP-08` |
 | ST 2022-7 の 2 ポート受信（マージは MTL） | `FR-VID-02`、`FR-AUD-02` |
 | バックエンドの切り替え（kernel socket／AF_XDP） | `CON-HW-04` |
-| 系統ごとの損失・補完、経路差、許容範囲の判定（暫定基準）、採用割合 | `FR-GUI-15`、`FR-CHK-22`（表示の素地） |
-| 受信状態（受信中／信号なし。約 1 秒） | `FR-GUI-11`（判定の素地） |
+| 系統ごとの損失・補完、経路差、採用割合（取れない値は「取得不可」） | `FR-GUI-15`、`FR-CHK-22`、`FR-CHK-25`（表示の素地） |
+| 状態と統計の公開（ステップ4・5 が読む） | `FR-GUI-11`、`FR-GUI-15`、`FR-API-06`（素地） |
 | SDP と実ストリームの ptime の食い違い時に実ストリームを優先 | `IF-AUD-04` |
