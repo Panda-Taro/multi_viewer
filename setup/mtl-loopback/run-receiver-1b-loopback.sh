@@ -3,10 +3,12 @@
 # run-receiver-1b-loopback.sh
 #
 # MultiViewer ステップ1b ― 受信部の 4 系統化と、合成部への受け渡し（共有メモリ）の検証
+# MultiViewer ステップ1c ― MTL のスケジューラの分割の検証（SCENARIOS=S）
 # （VM のループバック、検証専用）
 #
 # 実行方法（リポジトリの最上位で）:
-#   sudo bash setup/mtl-loopback/run-receiver-1b-loopback.sh
+#   sudo bash setup/mtl-loopback/run-receiver-1b-loopback.sh               （1b: P F B）
+#   sudo SCENARIOS=S bash setup/mtl-loopback/run-receiver-1b-loopback.sh   （1c: S）
 #
 # 前提: setup/verify-environment.sh で MTL を /opt/multiviewer-verify/prefix に導入済みであること。
 #       ステップ1a の検証（run-receiver-loopback.sh）と同じ仕組みで動く。
@@ -27,8 +29,25 @@
 #           約 1 秒で「信号なし」になること（確認4、FR-GUI-11）を、同じ操作で見る
 #        B  不正な SDP を混ぜて起動する（系統3＝RGB、系統4＝存在しないファイル）。系統1・2 と
 #           音声は受信を始めること（確認5）
+#        S  ステップ1c: 受信部の MTL のスケジューラを 1・2・4 個に分けて、映像 4 系統＋音声 1 系統を
+#           受ける。構成ごとに 3 点を見る:
+#             1. 4 系統とも 59.940 フィールド/秒（欠け 1% 以下、並びの乱れなし）
+#             2. スケジューラが複数作られ、系統が分散している（受信部のログと summary）
+#             3. どのスレッドも飽和していない（MTL 自身の負荷の指標 cpu busy が 95 以下＝MTL が
+#                「忙しい」とみなす閾値（rx_video_session_is_cpu_busy）を超えない、カーネルのソケットが
+#                パケットを捨てていない（/proc/net/udp の drops、/proc/net/snmp の RcvbufErrors）、
+#                スケジューラ以外の受信部のスレッドと受け側が 90% 未満）
+#           MTL のスケジューラはビジーポーリングで常に 100% 前後に見えるため（1b の 1 系統でも 101.5%）、
+#           スレッドの CPU 使用率では飽和を判断できない。CPU 使用率は記録として残す。
+#           送信プログラムも MTL を使い、同じ VM の CPU を取り合う。受信部の lcore（CPU 1〜s）と
+#           送信の CPU（残りの CPU。--cpus）を分けて指定する。送信は lcore を使わずスレッドで動かす
+#           （MTL のプロセス間の lcore 管理は lcore の番号で行うため、2 つのプロセスが lcore を明示すると
+#           取り合いになる）。送信が 59.94/s を出せなかった構成は「判定できず」とする
 #   7) 判定のまとめ（report.txt）。確認1（系統番号の一貫性）と確認6（第1／第2の交互、
 #      rtp_timestamp の単調増加）は P の結果から判定する
+#   メモリの記録（ステップ1c）: 実行中ずっと、1 秒ごとに hugepages と通常のメモリ（/proc/meminfo）、
+#      受信部・送信・受け側の RSS と hugepages、/dev/shm の使用量を memory.csv に残し、
+#      段階（フェーズ）ごとの要約を memory-summary.txt に出す（記録のみ。上限・下限の判定はしない）
 #
 # このスクリプトがやらないこと:
 #   - ネットワーク設定の変更（ip・tc・netplan・ethtool・sysctl net.* を使わない）
@@ -53,9 +72,20 @@
 #   STOP_AT        F で止める時刻（送信開始からの秒。既定 8）
 #   AUDIO_SDP_NAME 音声の SDP（既定 lb-audio-ptime1.sdp）
 #   PREFLIGHT_ONLY 1 にすると、ビルド・単体試験・安全確認までで終了する（hugepages も MTL も触らない）
+#   ステップ1c（S）:
+#   SPLITS         S で試す受信部のスケジューラの数（既定 "1 2 4"。1・2・4 のみ。4 系統を 3 つに均等に
+#                  分けることはできない）。1 は分割しない場合の基準（送信は分割する）
+#   SPLIT_RUN_S    S で各構成を送信する秒数（既定 30。MTL の統計（10 秒ごと）を 2 回以上取るため）
+#   PLANS          構成を直接指定する（既定は SPLITS と CPU の数から自動で決める）。空白で区切り、1 つを
+#                  「名前:受信部の帯域枠:受信部の lcore:送信の CPU:送信の帯域枠」で書く（帯域枠 0＝MTL の既定）
+#                  例 PLANS="s2:2600:1-2:4,5:2600 s4:1300:1-4:0,5:2600"
+#
+# ログの保存先: /opt/multiviewer-verify/logs/receiver-1b-<日時>（S を含むときは receiver-1c-<日時>）
 #
 # 終了コード: 0=判定がすべて PASS / 1=FAIL、または「観測できず」あり / 3=準備失敗・安全確認で中止
 #   性能（P）で 4 系統が成立しないことは FAIL に数えない（VM の性能の記録として残す）
+#   S は、分割した構成（2・4）で 2 点目（スケジューラの分散）が成り立ち、かつ成立した構成（1・3 点目が
+#   成り立ち、2 点目が成り立つか対象外）が 1 つ以上あれば PASS。送信が 59.94/s を出せなかった構成は「判定できず」
 #   「観測できず」: 観測できる時間がなかった（例: 受け側が送信の停止より前に終わっていた）。FAIL とは
 #   区別して理由とともに示す。各試験の実際の時刻は timeline.txt に残る
 # =============================================================================
@@ -66,7 +96,9 @@ VERIFY_ROOT="/opt/multiviewer-verify"
 PREFIX="${VERIFY_ROOT}/prefix"
 WORK_DIR="${VERIFY_ROOT}/receiver-1b"
 TS="$(date +%Y%m%d-%H%M%S)"
-OUT="${VERIFY_ROOT}/logs/receiver-1b-${TS}"
+SCENARIOS="${SCENARIOS:-P F B}"
+case " ${SCENARIOS} " in *" S "*) LOG_TAG="receiver-1c" ;; *) LOG_TAG="receiver-1b" ;; esac
+OUT="${VERIFY_ROOT}/logs/${LOG_TAG}-${TS}"
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_DIR="$(cd "${SCRIPT_DIR}/../.." && pwd)"
 RX_DIR="${REPO_DIR}/receiver"
@@ -84,12 +116,17 @@ MEM_RESERVE_MB="${MEM_RESERVE_MB:-768}"
 RUN_S="${RUN_S:-20}"
 SETTLE_S="${SETTLE_S:-4}"
 STAGES="${STAGES:-1 2 4}"
-SCENARIOS="${SCENARIOS:-P F B}"
 FAULT_N="${FAULT_N:-auto}"
 STOP_CH="${STOP_CH:-2}"
 STOP_AT="${STOP_AT:-8}"
 AUDIO_SDP_NAME="${AUDIO_SDP_NAME:-lb-audio-ptime1.sdp}"
 PREFLIGHT_ONLY="${PREFLIGHT_ONLY:-0}"
+SPLITS="${SPLITS:-1 2 4}"
+SPLIT_RUN_S="${SPLIT_RUN_S:-30}"
+PLANS="${PLANS:-}"
+# MTL が「忙しい」とみなす cpu busy の閾値（lib/src/st2110/st_rx_video_session.h の
+# rx_video_session_is_cpu_busy。cpu busy＝スケジューラの 1 周の平均時間 ÷（パケット間隔 × 3）× 100）
+MTL_BUSY_LIMIT=95
 
 IPC_PREFIX="mv-verify"
 SHM_NAMES=("${IPC_PREFIX}-video1" "${IPC_PREFIX}-video2" "${IPC_PREFIX}-video3" "${IPC_PREFIX}-video4" "${IPC_PREFIX}-audio")
@@ -110,6 +147,8 @@ HP_CHANGED=0
 RX_PID=""
 TX_PID=""
 CON_PID=""
+MEM_PID=""
+MEM_T0=""
 
 say() { printf '%s\n' "$*"; }
 hr() { say "-----------------------------------------------------------------------------"; }
@@ -163,6 +202,10 @@ cleanup() {
             say "  echo ${HP_ORIG} | sudo tee ${HP_NR}"
         fi
         HP_CHANGED=0
+    fi
+    if [ -n "$MEM_PID" ]; then
+        phase "後片付けの後（hugepages を戻した後）"
+        mem_stop
     fi
 }
 trap cleanup EXIT
@@ -248,6 +291,105 @@ stall_analysis() { # $1=試験のディレクトリ
 # timeout の子（実際のプログラム）の PID
 child_of() { [ -n "$1" ] && pgrep -P "$1" 2>/dev/null | head -n 1; }
 
+# --- メモリの記録（ステップ1c）------------------------------------------------------
+# 1 秒ごとに /proc/meminfo、受信部・送信・受け側の /proc/PID/status、/dev/shm の使用量を memory.csv に
+# 追記する。phase で今の段階を書き、その時点の値も 1 行残す（どの段階で何が増えたかを見るため）。
+# 記録のみ。hugepages の上限・下限の判定（NFR-DEP-12）はステップ7で行う
+MEM_HEADER="t_s,phase,MemTotal_kB,MemFree_kB,MemAvailable_kB,Cached_kB,Shmem_kB,AnonPages_kB,HugePages_Total,HugePages_Free,HugePages_Rsvd,Hugepagesize_kB,rx_VmRSS_kB,rx_RssAnon_kB,rx_RssShmem_kB,rx_HugetlbPages_kB,tx_VmRSS_kB,tx_RssAnon_kB,tx_RssShmem_kB,tx_HugetlbPages_kB,con_VmRSS_kB,con_RssShmem_kB,devshm_used_kB"
+mem_sample() {
+    local ph rx tx con
+    ph=$(cat "${OUT}/.phase" 2>/dev/null)
+    rx=$(pgrep -x mv-receiver 2>/dev/null | head -n 1)
+    tx=$(pgrep -x mtl-st2110-tx 2>/dev/null | head -n 1)
+    con=$(pgrep -x mv-ipc-consumer 2>/dev/null | head -n 1)
+    awk -v t0="$MEM_T0" -v now="$(now_s)" -v ph="$ph" \
+        -v shm="$(df -Pk /dev/shm 2>/dev/null | awk 'NR == 2 { print $3 }')" \
+        -v rxf="${rx:+/proc/${rx}/status}" -v txf="${tx:+/proc/${tx}/status}" -v conf="${con:+/proc/${con}/status}" '
+        function st(f, k,   line, a, v) {
+            v = ""
+            if (f == "") return ""
+            while ((getline line < f) > 0) { split(line, a, /[ \t:]+/); if (a[1] == k) { v = a[2]; break } }
+            close(f)
+            return v
+        }
+        BEGIN {
+            while ((getline line < "/proc/meminfo") > 0) { split(line, a, /[ \t:]+/); m[a[1]] = a[2] }
+            close("/proc/meminfo")
+            printf "%.1f,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s", now - t0, ph, m["MemTotal"], m["MemFree"], m["MemAvailable"],
+                m["Cached"], m["Shmem"], m["AnonPages"], m["HugePages_Total"], m["HugePages_Free"], m["HugePages_Rsvd"],
+                m["Hugepagesize"]
+            printf ",%s,%s,%s,%s", st(rxf, "VmRSS"), st(rxf, "RssAnon"), st(rxf, "RssShmem"), st(rxf, "HugetlbPages")
+            printf ",%s,%s,%s,%s", st(txf, "VmRSS"), st(txf, "RssAnon"), st(txf, "RssShmem"), st(txf, "HugetlbPages")
+            printf ",%s,%s,%s\n", st(conf, "VmRSS"), st(conf, "RssShmem"), shm
+        }' >>"${OUT}/memory.csv" 2>/dev/null
+}
+# 段階の名前（, を含めない）を書き、その時点の値を 1 行残す
+phase() {
+    [ -n "$MEM_T0" ] || return 0
+    printf '%s\n' "${1//,/、}" >"${OUT}/.phase"
+    mem_sample
+}
+mem_start() {
+    MEM_T0=$(now_s)
+    echo "$MEM_HEADER" >"${OUT}/memory.csv"
+    phase "$1"
+    ( trap - EXIT INT TERM; while :; do sleep 1; mem_sample; done ) &
+    MEM_PID=$!
+}
+mem_stop() {
+    [ -n "$MEM_PID" ] || return 0
+    kill "$MEM_PID" 2>/dev/null
+    wait "$MEM_PID" 2>/dev/null
+    MEM_PID=""
+}
+# memory.csv の段階ごとの要約（MiB）。段階は現れた順
+mem_summary() {
+    awk -F, 'NR == 1 { next }
+        function mib(x) { return (x == "") ? "-" : sprintf("%.0f", x / 1024) }
+        {
+            ph = $2; hs = ($12 == "" ? 2048 : $12)
+            if (!(ph in seen)) { seen[ph] = 1; order[++n] = ph; t1[ph] = $1; a1[ph] = $5; f1[ph] = $10; mina[ph] = $5 + 0; maxu[ph] = 0 }
+            t2[ph] = $1; a2[ph] = $5; f2[ph] = $10; tot[ph] = $9
+            if ($5 + 0 < mina[ph]) mina[ph] = $5 + 0
+            u = ($9 - $10) * hs; if (u > maxu[ph]) maxu[ph] = u
+            if ($13 + 0 > rr[ph]) rr[ph] = $13 + 0; if ($16 + 0 > rh[ph]) rh[ph] = $16 + 0
+            if ($17 + 0 > tr[ph]) tr[ph] = $17 + 0; if ($20 + 0 > th[ph]) th[ph] = $20 + 0
+            if ($21 + 0 > cr[ph]) cr[ph] = $21 + 0
+            if ($23 != "" && (!(ph in sh) || $23 + 0 > sh[ph])) sh[ph] = $23 + 0
+            if (memtotal == "") { memtotal = $3; hsize = hs }
+        }
+        END {
+            printf "MemTotal %s MiB、hugepage の大きさ %s kB。値は MiB（hugepages の「使用」＝確保 − 空き）\n", mib(memtotal), hsize
+            printf "%-44s %7s %22s %10s %16s %16s %8s %10s\n", "段階", "秒", "MemAvailable 始→最小→終", "hp 確保", "hp 使用（最大）", "受信部 RSS/hp", "送信 RSS/hp", "受け側RSS"
+            for (i = 1; i <= n; i++) { p = order[i]
+                printf "%-44s %7.1f %8s→%6s→%6s %10s %16s %9s/%-6s %6s/%-6s %8s  /dev/shm %s\n", p, t2[p] - t1[p], mib(a1[p]), mib(mina[p]), mib(a2[p]),
+                    mib(tot[p] * hsize), mib(maxu[p]), mib(rr[p]), mib(rh[p]), mib(tr[p]), mib(th[p]), mib(cr[p]), mib(sh[p]) }
+        }' "$1"
+}
+
+# --- カーネルのソケットの記録（ステップ1c）---------------------------------------------
+# MTL の kernel socket は 1 フローに 1 つの UDP ソケットを使い、スケジューラのタスクレットの中で recvfrom する。
+# スケジューラが追いつかないと、ソケットの受信バッファがあふれてカーネルがパケットを捨てる（MTL のソースの
+# 注記どおり、過負荷の痕跡は UdpRcvbufErrors とパケットの損失に出る）。
+# 受信部のソケット（/proc/PID/fd の socket:[inode] と /proc/net/udp の inode を突き合わせる）ごとに
+# 「宛先ポート rx_queue（バイト） drops」を 1 行ずつ出す。mawk には strtonum が無いため 16 進は自前で直す
+udp_socks() { # $1=PID
+    local inodes
+    [ -n "$1" ] || return 0
+    inodes=$(ls -l "/proc/$1/fd" 2>/dev/null | sed -n 's/.*socket:\[\([0-9]*\)\].*/\1/p' | tr '\n' ' ')
+    [ -n "$inodes" ] || return 0
+    awk -v inodes=" ${inodes} " '
+        function hex(s,   i, v) { v = 0; s = toupper(s); for (i = 1; i <= length(s); i++) v = v * 16 + index("0123456789ABCDEF", substr(s, i, 1)) - 1; return v }
+        FNR == 1 { next }
+        index(inodes, " " $10 " ") { split($2, la, ":"); split($5, q, ":"); printf "%.0f %.0f %.0f\n", hex(la[2]), hex(q[2]), $13 }' \
+        /proc/net/udp 2>/dev/null
+}
+# システム全体の UDP の統計（/proc/net/snmp）。「InErrors RcvbufErrors SndbufErrors InDatagrams」
+udp_snmp() {
+    awk '$1 == "Udp:" { if (!h) { for (i = 2; i <= NF; i++) nm[i] = $i; h = 1; next } for (i = 2; i <= NF; i++) v[nm[i]] = $i }
+        END { printf "%.0f %.0f %.0f %.0f\n", v["InErrors"], v["RcvbufErrors"], v["SndbufErrors"], v["InDatagrams"] }' /proc/net/snmp 2>/dev/null
+}
+
 say "============================================================================="
 say " 受信部の 4 系統化と合成部への受け渡しの検証（ステップ1b、検証専用）"
 say "============================================================================="
@@ -274,6 +416,7 @@ timeout --preserve-status 5 true >/dev/null 2>&1 && TO_KEEP=(--preserve-status)
 [ -f "$HP_NR" ] || die "${HP_NR} がありません（2MiB の hugepages を使えないカーネル構成）。"
 [ -d /dev/shm ] || die "/dev/shm がありません（共有メモリを置けない）。"
 num_ok "$RUN_S" ">= ${STOP_AT} + 6" || die "RUN_S（${RUN_S}）は STOP_AT（${STOP_AT}）+ 6 以上にしてください。"
+[[ "$SPLIT_RUN_S" =~ ^[0-9]+$ ]] && [ "$SPLIT_RUN_S" -ge 15 ] || die "SPLIT_RUN_S（${SPLIT_RUN_S}）は 15 以上の整数にしてください（MTL の統計は 10 秒ごと）。"
 case "$STOP_CH" in 1|2|3|4) ;; *) die "STOP_CH は 1〜4" ;; esac
 
 ARCH=$(gcc -dumpmachine 2>/dev/null || echo x86_64-linux-gnu)
@@ -289,6 +432,7 @@ case "$MTL_LIBDIR" in
 esac
 
 mkdir -p "$OUT" "$WORK_DIR" || die "${OUT} または ${WORK_DIR} を作れません。"
+mem_start "開始（ビルドの前）"
 
 LO_FLAGS=$(cat /sys/class/net/lo/flags 2>/dev/null || echo 0)
 LO_UP=$(( LO_FLAGS & 1 ))
@@ -319,7 +463,9 @@ command -v python3 >/dev/null 2>&1 && HAVE_PY=1
     say "                      HUGEPAGES_2M=${HUGEPAGES_2M} MEM_RESERVE_MB=${MEM_RESERVE_MB} AUDIO_SDP_NAME=${AUDIO_SDP_NAME}"
     say "系統と SDP          : 1=${VSDP[1]}（:${VPORT[1]}）2=${VSDP[2]}（:${VPORT[2]}）3=${VSDP[3]}（:${VPORT[3]}）4=${VSDP[4]}（:${VPORT[4]}）"
     say "共有メモリ          : /dev/shm/${IPC_PREFIX}-video1〜4、/dev/shm/${IPC_PREFIX}-audio（試験中のみ）"
-    say "lcore               : 指定しない（3 つのプロセスのうち MTL を使う 2 つの lcore は MTL の共有メモリの管理に任せる）"
+    say "lcore               : P・F・B は指定しない（MTL を使う 2 つのプロセスの lcore は MTL の共有メモリの管理に任せる）"
+    say "                      S は受信部に lcore（CPU 1〜s）、送信に CPU（--cpus。lcore を使わずスレッドで動かす）を指定"
+    say "設定（S）           : SPLITS=\"${SPLITS}\" SPLIT_RUN_S=${SPLIT_RUN_S} PLANS=\"${PLANS}\""
 } | tee "${OUT}/env.txt"
 
 [ "$LO_UP" -eq 1 ] || die "lo が UP になっていません。本スクリプトはネットワーク設定を変更しないため、ここで止めます。"
@@ -333,15 +479,16 @@ shm_clean
 # 2) ビルド
 # -----------------------------------------------------------------------------
 hr
+phase "ビルド"
 say "ビルド: ${WORK_DIR}"
 MTL_FLAGS=$(pkg-config --cflags --libs mtl)
 {
     echo "+ make -C ${RX_DIR} BUILD=${WORK_DIR} RPATH_FLAGS=... (test_sdp test_ipc mv-ipc-consumer mv-receiver)"
     make -C "$RX_DIR" BUILD="$WORK_DIR" RPATH_FLAGS="$RPATH_FLAGS" "$TEST_SDP_BIN" "$TEST_IPC_BIN" "$CON_BIN" "$RX_BIN" || exit 1
-    echo "+ gcc -std=gnu11 -O2 -g -Wall -Wextra -I${RX_DIR}/src -o ${TX_BIN} ${TX_SRC} mv_sdp.c mv_netvsc_guard.c ${MTL_FLAGS} -lpthread -lm ${RPATH_FLAGS}"
+    echo "+ gcc -std=gnu11 -O2 -g -Wall -Wextra -I${RX_DIR}/src -o ${TX_BIN} ${TX_SRC} mv_sdp.c mv_netvsc_guard.c mv_sch_info.c ${MTL_FLAGS} -lpthread -lm ${RPATH_FLAGS}"
     # shellcheck disable=SC2086  # pkg-config の出力と RPATH_FLAGS は空白で区切って渡す
     gcc -std=gnu11 -O2 -g -Wall -Wextra -I"${RX_DIR}/src" -o "$TX_BIN" "$TX_SRC" \
-        "${RX_DIR}/src/mv_sdp.c" "${RX_DIR}/src/mv_netvsc_guard.c" $MTL_FLAGS -lpthread -lm $RPATH_FLAGS
+        "${RX_DIR}/src/mv_sdp.c" "${RX_DIR}/src/mv_netvsc_guard.c" "${RX_DIR}/src/mv_sch_info.c" $MTL_FLAGS -lpthread -lm $RPATH_FLAGS
 } >"${OUT}/build.log" 2>&1
 BUILD_RC=$?
 say "  コンパイラ警告: $(grep -c ': warning:' "${OUT}/build.log") 件（${OUT}/build.log）"
@@ -358,6 +505,7 @@ set_result() { RESULT[$1]=$2; REASON[$1]=$3; }
 # 3) 単体試験（MTL を初期化しない）
 # -----------------------------------------------------------------------------
 hr
+phase "単体試験と安全確認"
 say "単体試験（MTL 不要）"
 "$TEST_SDP_BIN" "$SAMPLES" >"${OUT}/test_sdp.txt" 2>&1
 TEST_SDP_RC=$?
@@ -403,6 +551,7 @@ fi
 # 5) hugepages の一時確保（足りていれば何もしない）
 # -----------------------------------------------------------------------------
 hr
+phase "hugepages の確保"
 hp_nr=$(cat "$HP_NR")
 hp_free=$(cat "${HP_DIR}/free_hugepages")
 say "hugepages（2MiB）: 現在 nr=${hp_nr} free=${hp_free}、目標 free>=${HUGEPAGES_2M}（受信部と送信の 2 プロセスで使う）"
@@ -432,6 +581,7 @@ else
         [ "$hp_free" -ge "$HUGEPAGES_MIN" ] || die "hugepages を ${HUGEPAGES_MIN} ページ確保できませんでした（free=${hp_free}。メモリの断片化の可能性）。"
     fi
 fi
+phase "hugepages の確保後（試験の前）"
 
 # -----------------------------------------------------------------------------
 # 6) 試験
@@ -463,9 +613,15 @@ run_case() {
         [ -n "${TX_V[$k]:-}" ] && targs+=(--video-sdp "${k}:${TX_V[$k]}")
     done
     [ -n "$stop" ] && targs+=(--stop-video "$stop")
+    # ステップ1c（S）: スケジューラの帯域枠と lcore／CPU。run_split が local で渡す（P・F・B では空）
+    [ -n "${CASE_RX_QUOTA:-}" ] && [ "$CASE_RX_QUOTA" != 0 ] && rargs+=(--data-quota-mbs-per-sch "$CASE_RX_QUOTA")
+    [ -n "${CASE_RX_LCORES:-}" ] && rargs+=(--lcores "$CASE_RX_LCORES")
+    [ -n "${CASE_TX_CPUS:-}" ] && targs+=(--cpus "$CASE_TX_CPUS")
+    [ -n "${CASE_TX_QUOTA:-}" ] && [ "$CASE_TX_QUOTA" != 0 ] && targs+=(--data-quota-mbs-per-sch "$CASE_TX_QUOTA")
     printf '%q ' "$RX_BIN" "${rargs[@]}" >"${d}/command-receiver.txt"
     printf '%q ' "$TX_BIN" "${targs[@]}" >"${d}/command-tx.txt"
     shm_clean
+    phase "${name}: 受信部の起動"
 
     # 受信部は MTL の後片付けに時間がかかることがあるため、timeout の強制終了までの猶予を 25 秒にする
     # （stop_pid の待ち 30 秒より短く。止まるまでの秒数は記録する）
@@ -513,14 +669,16 @@ run_case() {
         say "  送信プログラムが送信を始めませんでした。送信のログ（末尾 20 行）:"
         tail -n 20 "${d}/tx.log" | sed 's/^/    /'
     else
+        phase "${name}: 送信中"
         say "  送信を開始しました（${RUN_S} 秒$( [ -n "$stop" ] && echo "、系統 ${stop%@*} は ${stop#*@} 秒で停止" )）。"
         # CPU の計測（送信開始の 3 秒後から）
         sleep_until "$(t_plus "$t0" 3)"
         local prx ptx pcon s1 s2 r1 x1 c1 r2 x2 c2 ta tb
         prx=$(child_of "$RX_PID"); ptx=$(child_of "$TX_PID"); pcon=$(child_of "$CON_PID")
         thread_ticks "$prx" >"${d}/.thr-rx-1"; thread_ticks "$ptx" >"${d}/.thr-tx-1"
-        local pf1 pf2 vm1 vm2
+        local pf1 pf2 vm1 vm2 u1 u2
         pf1=$(proc_faults "$prx"); vm1=$(vm_snap)
+        udp_socks "$prx" >"${d}/.udp-1"; u1=$(udp_snmp)
         r1=$(proc_ticks "$prx"); x1=$(proc_ticks "$ptx"); c1=$(proc_ticks "$pcon"); s1=$(sys_ticks); ta=$(now_s)
         if [ -n "$stop" ]; then
             # 止めた 2.5 秒後の状態 JSON。cp -p で、受信部が書いた時刻（mtime）を残す
@@ -534,6 +692,7 @@ run_case() {
         r2=$(proc_ticks "$prx"); x2=$(proc_ticks "$ptx"); c2=$(proc_ticks "$pcon"); s2=$(sys_ticks); tb=$(now_s)
         thread_ticks "$prx" >"${d}/.thr-rx-2"; thread_ticks "$ptx" >"${d}/.thr-tx-2"
         pf2=$(proc_faults "$prx"); vm2=$(vm_snap)
+        udp_socks "$prx" >"${d}/.udp-2"; u2=$(udp_snmp)
         cp -p "${d}/status.json" "${d}/status-running.json" 2>/dev/null
         CPU_WIN=$(t_diff "$ta" "$tb")
         pct() { [ -n "$1" ] && [ -n "$2" ] && awk -v a="$1" -v b="$2" -v hz="$CLK_TCK" -v w="$CPU_WIN" \
@@ -564,7 +723,19 @@ run_case() {
             echo "送信（PID ${ptx:-?}）のスレッドごとの CPU:"
             thread_pct "${d}/.thr-tx-1" "${d}/.thr-tx-2" "$CPU_WIN"
         } >"${d}/cpu-threads.txt"
-        rm -f "${d}"/.thr-rx-1 "${d}"/.thr-rx-2 "${d}"/.thr-tx-1 "${d}"/.thr-tx-2
+        # カーネルのソケットが捨てたパケット（計測時間中の差分）。受信部のソケットの drops と、システム全体の
+        # UDP の統計。スケジューラが追いつかなければ、ここに数が出る（ステップ1c の 3 点目）
+        {
+            echo "window_s=${CPU_WIN}"
+            echo "udp.rx_sockets=$(wc -l <"${d}/.udp-2" | tr -d ' ')"
+            awk 'NR == FNR { a[$1] = $3; next } { d = $3 - (($1 in a) ? a[$1] : 0); s += d; t += $3 }
+                END { printf "udp.rx_drops_delta=%.0f\nudp.rx_drops_total=%.0f\n", s, t }' "${d}/.udp-1" "${d}/.udp-2"
+            awk -v a="$u1" -v b="$u2" 'BEGIN { split(a, p, " "); split(b, q, " ")
+                printf "udp.snmp.InErrors_delta=%.0f\nudp.snmp.RcvbufErrors_delta=%.0f\nudp.snmp.SndbufErrors_delta=%.0f\nudp.snmp.InDatagrams_delta=%.0f\n", q[1] - p[1], q[2] - p[2], q[3] - p[3], q[4] - p[4] }'
+            awk 'NR == FNR { a[$1] = $3; next } { printf "udp.port%s=rx_queue %s バイト、drops %s（計測時間中 +%.0f）\n", $1, $2, $3, $3 - (($1 in a) ? a[$1] : 0) }' \
+                "${d}/.udp-1" "${d}/.udp-2"
+        } >"${d}/udp.txt"
+        rm -f "${d}"/.thr-rx-1 "${d}"/.thr-rx-2 "${d}"/.thr-tx-1 "${d}"/.thr-tx-2 "${d}"/.udp-1 "${d}"/.udp-2
         num_ok "$CPU_WIN" ">= 5" || say "  注意: CPU の計測時間が ${CPU_WIN} 秒しかありません（値は参考にならない）。"
     fi
     stop_pid "$CON_PID" 5; CON_PID=""
@@ -572,12 +743,14 @@ run_case() {
     wait "$TX_PID" 2>/dev/null
     CASE_TX_RC=$?
     TX_PID=""
+    phase "${name}: 送信の終了後"
     say "  送信の終了コード: ${CASE_TX_RC}（$(grep -E '^tx\.video[0-9]\.fields=|^tx\.audio\.frames=' "${d}/tx.log" | tr '\n' ' ')）"
     sleep "$SETTLE_S"
     stop_pid "$RX_PID" 30
     CASE_RX_RC=$?
     CASE_RX_STOP_S=$STOP_ELAPSED
     RX_PID=""
+    phase "${name}: 受信部の停止後"
     {
         echo "t0_epoch=${t0}（送信プログラムの「送信を開始しました」を確認した時刻。以下は t0 からの秒）"
         [ -n "$stop" ] && echo "stop_video_at=${stop#*@}（系統 ${stop%@*}。送信側の時計で、送信開始から）"
@@ -590,17 +763,24 @@ run_case() {
         echo "late_sleeps=${SLEEP_LATE:-なし}"
     } >"${d}/timeline.txt"
     stall_analysis "$d" >"${d}/stall-analysis.txt"
-    # MTL がセッションをどのスケジューラ（lcore）に載せたか（MTL のログ。info 以上で出る）
-    grep -E 'succ on sch|SCH\(' "${d}/receiver.log" >"${d}/mtl-sch-receiver.txt" 2>/dev/null
-    grep -E 'succ on sch|SCH\(' "${d}/tx.log" >"${d}/mtl-sch-tx.txt" 2>/dev/null
+    # MTL がセッションをどのスケジューラ（lcore）に載せたか（MTL のログ。info 以上で出る）。ステップ1c で、
+    # スケジューラの作成（sch_request）、帯域枠の加算、タスクレットの登録、lcore の取得と起動、lcore の指定、
+    # 受信部・送信プログラム自身の配置の報告も残す
+    local sch_re='sch_request|succ on sch|st30_rx_create\(|st30_tx_create\(|mt_sch_add_quota|mt_sch_get_by_socket|registered into slot|sch_start|succ on (shm|manager) lcore|SCH\(|lcores: |MTL のスケジューラ|  sch [0-9]+: スレッド|^CPU: |^lcore: '
+    grep -E "$sch_re" "${d}/receiver.log" >"${d}/mtl-sch-receiver.txt" 2>/dev/null
+    grep -E "$sch_re" "${d}/tx.log" >"${d}/mtl-sch-tx.txt" 2>/dev/null
+    # MTL のセッションの統計（10 秒ごと）。fps と cpu busy（MTL 自身の負荷の指標）
+    grep -E 'RX_VIDEO_SESSION\(|RX_AUDIO_SESSION\(' "${d}/receiver.log" >"${d}/mtl-stat-receiver.txt" 2>/dev/null
+    grep -E 'TX_VIDEO_SESSION\(|TX_AUDIO_SESSION\(' "${d}/tx.log" >"${d}/mtl-stat-tx.txt" 2>/dev/null
     say "  受信部の終了コード: ${CASE_RX_RC}（停止に ${CASE_RX_STOP_S} 秒）  CPU（1 CPU＝100%、${NCPU} CPU、${CPU_WIN:-?} 秒間）: 受信部 ${CPU_RX:-?}% 送信 ${CPU_TX:-?}% 受け側 ${CPU_CON:-?}% 全体の使用率 ${CPU_SYS:-?}% steal ${CPU_STEAL:-?}%"
     [ -n "$SLEEP_LATE" ] && say "  注意: 予定の時刻を過ぎてから処理した箇所があります（遅れ ${SLEEP_LATE} 秒。${d}/timeline.txt）"
     say "  hugepages（2MiB）: free=$(cat "${HP_DIR}/free_hugepages")（試験後）、残った共有メモリ $(ls /dev/shm 2>/dev/null | grep -c "^${IPC_PREFIX}-") 個"
 }
 
-# MTL のスケジューラへのセッションの割り当て（"succ on sch N" の数を sch ごとに）。無ければ空
+# MTL のスケジューラへの映像のセッションの割り当て（"st20_rx_create_with_mask, succ on sch N" の数を sch
+# ごとに）。無ければ空。終了時の "st20_rx_free, succ on sch N" は数えない
 sch_summary() {
-    grep -o 'succ on sch [0-9]*' "$1" 2>/dev/null | awk '{ n[$4]++ } END { for (s in n) printf "sch%s に %d 個 ", s, n[s] }'
+    grep -oE 'create_with_mask, succ on sch [0-9]+' "$1" 2>/dev/null | awk '{ n[$NF]++ } END { for (s in n) printf "sch%s に %d 個 ", s, n[s] }'
 }
 
 # 受信部側（summary.txt）の映像 1 系統。$1=summary $2=系統 $3=送った秒数 $4=出力先
@@ -1045,6 +1225,228 @@ check_channels() { # $1=P の系統数
     [ "$ok" -eq 1 ] && C1=PASS || C1=FAIL
 }
 
+# --- S: MTL のスケジューラの分割（ステップ1c）---------------------------------------
+# 構成の自動決定（PLANS が空のとき）。CPU 0 は受信部の main lcore（EAL の初期化用。スケジューラは載らない）
+# で、受信部の受信スレッド・監視、受け側、OS 用に空けておく（受信部のスケジューラ以外のスレッドは CPU に固定
+# されない。MTL は rte_eal_init を別スレッドで呼ぶため）。受信部のスケジューラ s 個は CPU 1〜s。送信は 4 系統を
+# 帯域枠 2600 で 2 つのスケジューラに分け、残った CPU の上位 2 つで動かす。残りが 1 つだけなら CPU 0 とその
+# 1 つ（すべての CPU でビジーポーリングのスレッドが動くため、受信スレッド・監視・受け側はそれらと CPU を分け合う）。
+# 送信も分けるのは、送信側の 1 本のスケジューラが 4 系統分の sendto（ループバックでは受け取り側のカーネルの
+# 処理もこの CPU で行われる）を担って頭打ちになると、受信部の分割の効果を判定できないため。
+# 帯域枠: 1080i59.94 10bit の 1 系統は 1294 Mbps（1 ポート）。2600＝2 系統（2588）＋音声（2600/1000＝2）、
+# 1300＝1 系統（1294）＋音声（1）。0＝MTL の既定（31068 Mbps。4 系統とも 1 つに載る）
+auto_plans() {
+    local s q l t out=""
+    for s in $SPLITS; do
+        case "$s" in
+            1) q=0; l="1" ;;
+            2) q=2600; l="1-2" ;;
+            4) q=1300; l="1-4" ;;
+            *) say "SPLITS の ${s} は飛ばします（1・2・4 のみ。4 系統を ${s} つのスケジューラに均等には分けられない）。" >&2; continue ;;
+        esac
+        if [ $(( NCPU - 1 - s )) -ge 2 ]; then
+            t="$(( NCPU - 2 )),$(( NCPU - 1 ))"
+        elif [ $(( NCPU - 1 - s )) -eq 1 ]; then
+            t="0,$(( NCPU - 1 ))"
+        else
+            say "SPLITS の ${s} は飛ばします（CPU ${NCPU} 個では、受信部の lcore ${l} と送信の CPU を分けられない）。" >&2
+            continue
+        fi
+        out+="s${s}:${q}:${l}:${t}:2600 "
+    done
+    printf '%s\n' "$out"
+}
+# CPU の並び（例 "1-4"、"4,5"）の個数
+cpulist_count() {
+    awk -v s="$1" 'BEGIN { n = split(s, p, ","); c = 0
+        for (i = 1; i <= n; i++) { if (split(p[i], r, "-") == 2) c += r[2] - r[1] + 1; else if (p[i] != "") c++ }
+        print c }'
+}
+# 配列の要素を「、」でつなぐ
+join_ja() { local out="" x; for x in "$@"; do out+="${out:+、}${x}"; done; printf '%s' "$out"; }
+
+declare -A SP_RES SP_NOTE SP_I1 SP_I2 SP_I3 SP_TXOK SP_NSCH SP_LC
+SP_NAMES=()
+AUTO_PLANS=0
+run_split() { # $1=名前 $2=受信部の帯域枠 $3=受信部の lcore $4=送信の CPU $5=送信の帯域枠
+    local name="$1" d="${OUT}/S-$1" k s c j exp x
+    # run_case へ渡す（bash の local は、ここから呼んだ関数にも見える。run_split を出ると元に戻る）
+    local CASE_RX_QUOTA="$2" CASE_RX_LCORES="$3" CASE_TX_CPUS="$4" CASE_TX_QUOTA="$5" RUN_S="$SPLIT_RUN_S"
+    local cfg lcount
+    lcount=$(cpulist_count "$3")
+    cfg="受信部: 帯域枠 $( [ "$2" = 0 ] && echo "MTL の既定（31068 Mbps）" || echo "$2 Mbps" )、lcore ${3}（CPU 0 は main lcore）／送信: CPU ${4}（スレッド）、帯域枠 $( [ "$5" = 0 ] && echo "MTL の既定" || echo "$5 Mbps" )"
+    SP_NAMES+=("$name"); SP_LC[$name]=$lcount
+    RX_V=(); TX_V=()
+    for k in 1 2 3 4; do RX_V[$k]="${SAMPLES}/${VSDP[$k]}"; TX_V[$k]="${SAMPLES}/${VSDP[$k]}"; done
+    hr
+    say "S-${name}: 映像 4 系統＋音声、${RUN_S} 秒。${cfg}"
+    run_case "S-${name}" "" "1,2,3,4"
+    s="${d}/summary.txt"; c="${d}/consumer.txt"; j="${d}/judge.txt"
+    : >"$j"
+    {
+        echo "構成 ${name}: ${cfg}"
+        echo "  受信部: $(cat "${d}/command-receiver.txt" 2>/dev/null)"
+        echo "  送信  : $(cat "${d}/command-tx.txt" 2>/dev/null)"
+    } >"${d}/split-summary.txt"
+    if [ "$CASE_RX_STARTED" -ne 1 ] || [ ! -s "$s" ] || [ ! -s "$c" ]; then
+        SP_RES[$name]=FAIL; SP_NOTE[$name]="受信部または受け側の集計が無い（${d}。receiver.log、tx.log を参照）"
+        SP_I1[$name]=-; SP_I2[$name]=-; SP_I3[$name]=-; SP_TXOK[$name]=?; SP_NSCH[$name]=99
+        echo "  結果: FAIL（${SP_NOTE[$name]}）" >>"${d}/split-summary.txt"
+        say "  S-${name}: FAIL（${SP_NOTE[$name]}）"
+        return
+    fi
+
+    # --- 1. 4 系統とも 59.940 フィールド/秒（欠け 1% 以下、並びの乱れなし）---
+    local i1=PASS f1=() rl=()
+    for k in 1 2 3 4; do
+        judge_rx_video "$s" "$k" "$RUN_S" "$j"
+        [ "$JR" = PASS ] || { i1=FAIL; f1+=("受信部 系統${k}"); }
+        exp=$(kv "video${k}.expected_rate" "$s")
+        judge_con_video "$c" "$k" "${exp:-59.94}" "$j"
+        [ "$JC" = PASS ] || { i1=FAIL; f1+=("受け側 系統${k}"); }
+        rl+=("系統${k} $(kv "video${k}.rate_fps" "$s")/s（欠け $(kv "video${k}.incomplete" "$s")/$(kv "video${k}.fields" "$s")、損失 $(kv "video${k}.mtl.a.lost" "$s")、並びの乱れ $(kv "video${k}.parity_errors" "$s")）")
+    done
+    judge_audio "$s" "$c" "$j"
+    [ "$JA" = PASS ] || { i1=FAIL; f1+=("音声"); }
+
+    # 送信が 59.94/s を出せたか（出せなければ受信部の判定にならない）
+    local txs txok=1 txl=() tf tr
+    txs=$(kv tx.seconds "${d}/tx.log")
+    for k in 1 2 3 4; do
+        tf=$(kv "tx.video${k}.frames_sent" "${d}/tx.log"); [ -n "$tf" ] || tf=$(kv "tx.video${k}.fields" "${d}/tx.log")
+        tr=$(awk -v f="${tf:-0}" -v t="${txs:-0}" 'BEGIN { if (t > 0) printf "%.3f", f / t; else print "?" }')
+        txl+=("系統${k} ${tr}/s")
+        num_ok "$tr" ">= 59.94 * 0.97" || txok=0
+    done
+    [ "$CASE_TX_RC" = 0 ] || txok=0
+
+    # --- 2. スケジューラが複数作られ、系統が分散している ---
+    local schs=() nsch maxv minv logn a_sch sk cpus chs thr_ok=1 cpul=() sl=() i2 n2=() ids
+    for k in 1 2 3 4; do schs+=("$(kv "video${k}.mtl.sch" "$s")"); done
+    nsch=$(printf '%s\n' "${schs[@]}" | grep -E '^[0-9]+$' | sort -u | wc -l | tr -d ' ')
+    read -r maxv minv < <(printf '%s\n' "${schs[@]}" | grep -E '^[0-9]+$' | sort | uniq -c |
+        awk '{ if (mx == "" || $1 > mx) mx = $1; if (mn == "" || $1 < mn) mn = $1 } END { print mx + 0, mn + 0 }')
+    logn=$(grep -oE 'create_with_mask, succ on sch [0-9]+' "${d}/mtl-sch-receiver.txt" 2>/dev/null | awk '{ print $NF }' | sort -u | wc -l | tr -d ' ')
+    # 音声のスケジューラ（MTL のログ「st30_rx_create(sch,session), succ on …」）
+    a_sch=$(sed -n 's/.*st30_rx_create(\([0-9][0-9]*\),.*/\1/p' "${d}/mtl-sch-receiver.txt" 2>/dev/null | head -n 1)
+    ids=$( { printf '%s\n' "${schs[@]}"; [ -n "$a_sch" ] && echo "$a_sch"; } | grep -E '^[0-9]+$' | sort -un)
+    for sk in $ids; do
+        cpus=$(kv "mtl.sch${sk}.cpus_allowed" "$s")
+        chs=""
+        for k in 1 2 3 4; do [ "${schs[$((k - 1))]}" = "$sk" ] && chs+="${chs:+、}映像 系統${k}"; done
+        [ "$a_sch" = "$sk" ] && chs+="${chs:+、}音声"
+        sl+=("sch ${sk}: スレッド mtl_sch_${sk}（tid $(kv "mtl.sch${sk}.tid" "$s")）動いてよい CPU ${cpus:-?}、最後に動いた CPU $(kv "mtl.sch${sk}.last_cpu" "$s")。${chs}")
+        [[ "$cpus" =~ ^[0-9]+$ ]] || thr_ok=0   # スケジューラは 1 つの CPU に固定されているはず
+        cpul+=("${cpus:-?}")
+    done
+    [ "$(printf '%s\n' "${cpul[@]}" | sort -u | wc -l | tr -d ' ')" = "${#cpul[@]}" ] || thr_ok=0  # 互いに別の CPU
+    if [ "$2" = 0 ]; then
+        i2="対象外"
+        n2+=("分割しない基準（帯域枠は MTL の既定）")
+    else
+        i2=PASS
+        [ "${nsch:-0}" -ge 2 ] || { i2=FAIL; n2+=("映像が載ったスケジューラが ${nsch:-0} 個（2 個以上のはず）"); }
+        [ $(( ${maxv:-0} - ${minv:-0} )) -le 1 ] || { i2=FAIL; n2+=("系統の偏り（1 つのスケジューラに最大 ${maxv} 系統、最小 ${minv} 系統）"); }
+        [ "$logn" = "$nsch" ] || { i2=FAIL; n2+=("MTL のログ（create_with_mask, succ on sch）では ${logn} 個、summary では ${nsch} 個"); }
+        [ "$thr_ok" -eq 1 ] || { i2=FAIL; n2+=("スケジューラのスレッドが、それぞれ別の 1 つの CPU に固定されていない（${cpul[*]}）"); }
+        if [ "$AUTO_PLANS" -eq 1 ] && [ "${nsch:-0}" != "$lcount" ]; then
+            i2=FAIL; n2+=("スケジューラの数 ${nsch:-0} が受信部の lcore の数 ${lcount} と違う")
+        fi
+    fi
+
+    # --- 3. どのスレッドも飽和していない ---
+    local i3=PASS f3=() n3=() busy busyl socks drops rcvbuf thr_hi thr_pct schcpu loops
+    busy=$(grep -oE 'RX_VIDEO_SESSION\([0-9]+,[0-9]+\): throughput [0-9.]+ Mb/s, cpu busy [0-9.]+' "${d}/mtl-stat-receiver.txt" 2>/dev/null |
+        awk '{ v = $NF + 0; if (n == 0 || v > m) m = v; n++ } END { if (n) printf "%.1f", m }')
+    busyl=$(grep -oE 'RX_VIDEO_SESSION\([0-9]+,[0-9]+\): throughput [0-9.]+ Mb/s, cpu busy [0-9.]+' "${d}/mtl-stat-receiver.txt" 2>/dev/null |
+        awk '{ split($1, a, /[(),:]/); k = "sch" a[2] " session " a[3]; v = $NF + 0; if (!(k in m) || v > m[k]) m[k] = v }
+             END { for (k in m) printf "%s 最大 %.1f、", k, m[k] }' | sed 's/、$//')
+    socks=$(kv udp.rx_sockets "${d}/udp.txt"); drops=$(kv udp.rx_drops_delta "${d}/udp.txt"); rcvbuf=$(kv udp.snmp.RcvbufErrors_delta "${d}/udp.txt")
+    # 受信部のスレッドのうち、スケジューラ以外で最も忙しいもの（cpu-threads.txt は多い順）
+    thr_hi=$(awk '/^送信/ { exit } /%  tid / && $4 !~ /^mtl_sch_/ { print; exit }' "${d}/cpu-threads.txt" 2>/dev/null | sed 's/^ *//; s/   */ /g')
+    thr_pct=$(awk '{ sub(/%/, "", $1); print $1; exit }' <<<"$thr_hi")
+    # cpu-threads.txt の 1 行: 使用率% tid TID 名前 最後に動いた CPU n 動いてよい CPU list（$1 $3 $4 $7 $10）
+    schcpu=$(awk '/^送信/ { exit } /%  tid / && $4 ~ /^mtl_sch_/ { printf "%s %s（CPU %s、動いてよい CPU %s）、", $4, $1, $7, $10 }' "${d}/cpu-threads.txt" 2>/dev/null | sed 's/、$//')
+    # MTL の「SCH(0:sch_0): tasklets 2, lcore 1(t_pid: 2421), avg loop 7629 ns」の最後の値
+    loops=$(grep -oE 'SCH\([0-9]+:[^)]*\): tasklets [0-9]+, lcore [0-9]+\(t_pid: [0-9]+\), avg loop [0-9]+ ns' "${d}/mtl-sch-receiver.txt" 2>/dev/null |
+        awk '{ split($1, a, /[(:]/); last[a[2]] = $(NF - 1) } END { for (k in last) printf "sch%s %s ns、", k, last[k] }' | sed 's/、$//')
+    if [ -n "$busy" ]; then
+        num_ok "$busy" "<= ${MTL_BUSY_LIMIT}" || { i3=FAIL; f3+=("MTL の cpu busy が最大 ${busy}（MTL が「忙しい」とみなす ${MTL_BUSY_LIMIT} を超えた）"); }
+    else
+        n3+=("MTL の cpu busy を取得できず（receiver.log に RX_VIDEO_SESSION の統計が無い）")
+    fi
+    if [ "${socks:-0}" -gt 0 ]; then
+        [ "${drops:-x}" = 0 ] || { i3=FAIL; f3+=("受信部のソケットがパケットを捨てた（drops +${drops:-?}）"); }
+    else
+        n3+=("受信部の UDP ソケットを見つけられず（システム全体の RcvbufErrors だけで判断）")
+    fi
+    [ "${rcvbuf:-x}" = 0 ] || { i3=FAIL; f3+=("UDP の受信バッファあふれ（RcvbufErrors +${rcvbuf:-?}）"); }
+    if [ -n "$thr_pct" ]; then
+        num_ok "$thr_pct" "< 90" || { i3=FAIL; f3+=("受信部のスケジューラ以外のスレッドが 90% 以上（${thr_hi}）"); }
+    else
+        n3+=("受信部のスレッドごとの CPU を取得できず")
+    fi
+    num_ok "${CPU_CON:-x}" "< 90" || { i3=FAIL; f3+=("受け側が ${CPU_CON:-?}%"); }
+
+    # --- 構成の結果 ---
+    local res note=""
+    if [ "$i1" = PASS ] && [ "$i3" = PASS ] && [ "$i2" != FAIL ]; then
+        res="成立"
+    elif [ "$txok" -eq 0 ] && [ "$i1" = FAIL ]; then
+        res="判定できず"; note="送信が 59.94/s を出せていない（送信側の不足のため、受信部の判定にならない）"
+    else
+        res="不成立"
+        [ "$i1" = PASS ] || note+="1. ${f1[*]} "
+        [ "$i2" != FAIL ] || note+="2. $(join_ja "${n2[@]}") "
+        [ "$i3" = PASS ] || note+="3. $(join_ja "${f3[@]}")"
+    fi
+    SP_RES[$name]=$res; SP_NOTE[$name]=$note; SP_I1[$name]=$i1; SP_I2[$name]=$i2; SP_I3[$name]=$i3
+    SP_TXOK[$name]=$txok; SP_NSCH[$name]=${nsch:-99}
+    {
+        echo "  結果: ${res}${note:+  ${note}}"
+        echo "  1. レート・欠け・並び: ${i1}  $(join_ja "${rl[@]}")、音声 ${JA}"
+        echo "  2. スケジューラの分散: ${i2}  映像が載ったスケジューラ ${nsch:-?} 個（MTL のログでも ${logn:-?} 個）、MTL の sch_cnt $(kv mtl.sch_cnt "$s")、lcore_cnt $(kv mtl.lcore_cnt "$s")、スレッド $(kv mtl.sch_threads "$s") 本${n2[*]:+。$(join_ja "${n2[@]}")}"
+        for x in "${sl[@]}"; do echo "       ${x}"; done
+        echo "       受信部の main スレッド（受信スレッド・監視はこれを引き継ぐ）の CPU: $(kv mtl.affinity_after_init "$s")（mtl_init の前は $(kv mtl.affinity_before_init "$s")）"
+        echo "  3. 飽和: ${i3}  MTL の cpu busy 最大 ${busy:-?}（閾値 ${MTL_BUSY_LIMIT}。${busyl:-内訳なし}）、ソケットの drops +${drops:-?}（ソケット ${socks:-?} 個）、RcvbufErrors +${rcvbuf:-?}、スケジューラ以外で最も忙しいスレッド ${thr_hi:-?}、受け側 ${CPU_CON:-?}%"
+        for x in "${f3[@]}"; do echo "       FAIL: ${x}"; done
+        for x in "${n3[@]}"; do echo "       注意: ${x}"; done
+        echo "       参考（判定に使わない）: スケジューラのスレッドの CPU（ビジーポーリングのため負荷が低くても 100% 前後）: ${schcpu:-?}"
+        echo "       参考: スケジューラの 1 周の平均時間（MTL、最後の値）: ${loops:-?}"
+        echo "       参考: 全体の CPU ${CPU_SYS:-?}%（${NCPU} CPU）、受信部 ${CPU_RX:-?}%、送信 ${CPU_TX:-?}%、steal ${CPU_STEAL:-?}%"
+        echo "  送信: $( [ "$txok" -eq 1 ] && echo "59.94/s を出せた" || echo "59.94/s を出せていない" )  $(join_ja "${txl[@]}")（送った枚数 ÷ ${txs:-?} 秒）、終了コード ${CASE_TX_RC}"
+        echo "       送信側の MTL の統計（10 秒ごとの fps）: $(grep -oE 'TX_VIDEO_SESSION\([0-9]+,[0-9]+:[^)]*\): fps [0-9.]+' "${d}/mtl-stat-tx.txt" 2>/dev/null | sed 's/.*fps //' | tr '\n' ' ')"
+        echo "       送信のスケジューラ: $(grep -E '^  sch [0-9]+: スレッド' "${d}/tx.log" 2>/dev/null | sed 's/^ *//' | tr '\n' ' ')"
+    } >>"${d}/split-summary.txt"
+    sed -n '4,$p' "${d}/split-summary.txt" | tee -a "$j"
+    say "  S-${name}: ${res}${note:+  ${note}}"
+}
+
+S_RES=未実施; S_MIN=""; S_NOTE=""
+# S 全体の判定と、成立した最小の構成（映像が載ったスケジューラの数が最も少ないもの）
+split_overall() {
+    local n best="" bestn=99 ok_any=0 split_ran=0 i2_bad=0 undecided=0
+    for n in ${SP_NAMES[@]+"${SP_NAMES[@]}"}; do
+        case "${SP_I2[$n]:-}" in PASS) split_ran=1 ;; FAIL) split_ran=1; i2_bad=1 ;; esac
+        [ "${SP_RES[$n]:-}" = 判定できず ] && undecided=1
+        if [ "${SP_RES[$n]:-}" = 成立 ]; then
+            ok_any=1
+            if [ "${SP_NSCH[$n]}" -lt "$bestn" ]; then bestn=${SP_NSCH[$n]}; best=$n; fi
+        fi
+    done
+    S_MIN=$best
+    if [ ${#SP_NAMES[@]} -eq 0 ]; then
+        S_RES=未実施
+    elif [ "$ok_any" -eq 1 ] && [ "$split_ran" -eq 1 ] && [ "$i2_bad" -eq 0 ]; then
+        S_RES=PASS; S_NOTE="成立した最小の構成: ${best}（映像が載ったスケジューラ ${bestn} 個）"
+    elif [ "$ok_any" -eq 0 ] && [ "$undecided" -eq 1 ]; then
+        S_RES=判定できず; S_NOTE="送信が 59.94/s を出せなかった構成があり、成立した構成が無い"
+    else
+        S_RES=FAIL
+        S_NOTE="$( [ "$ok_any" -eq 1 ] && echo "成立した最小の構成: ${best}。" )$( [ "$split_ran" -eq 0 ] && echo "分割した構成（2・4）を試していない。" )$( [ "$i2_bad" -eq 1 ] && echo "分割した構成でスケジューラが分散していない。" )$( [ "$ok_any" -eq 0 ] && echo "成立した構成が無い。" )"
+    fi
+}
+
 C1=未実施; C6=未実施; F_C2=未実施; F_C3=未実施; F_C4=未実施; B_C5=未実施; F_WHY3=""; F_WHY4=""
 F_NOTE=""; B_NOTE=""; FN_USED=""
 for sc in $SCENARIOS; do
@@ -1075,6 +1477,25 @@ for sc in $SCENARIOS; do
             fi
             ;;
         B) run_badsdp ;;
+        S)
+            if [ -n "$PLANS" ]; then
+                S_PLANS="$PLANS"; AUTO_PLANS=0
+            else
+                S_PLANS=$(auto_plans); AUTO_PLANS=1
+            fi
+            hr
+            say "S: 試す構成（名前:受信部の帯域枠:受信部の lcore:送信の CPU:送信の帯域枠）: ${S_PLANS:-なし}$( [ "$AUTO_PLANS" -eq 1 ] && echo "（SPLITS と CPU ${NCPU} 個から自動）" )"
+            for pl in $S_PLANS; do
+                IFS=: read -r p_name p_rq p_rl p_tc p_tq <<<"$pl"
+                if [ -z "${p_name:-}" ] || [ -z "${p_rl:-}" ] || [ -z "${p_tc:-}" ] ||
+                    ! [[ "${p_rq:-x}" =~ ^[0-9]+$ ]] || ! [[ "${p_tq:-x}" =~ ^[0-9]+$ ]]; then
+                    say "S: 構成「${pl}」の形式が不正なため飛ばします（名前:受信部の帯域枠:受信部の lcore:送信の CPU:送信の帯域枠）。"
+                    continue
+                fi
+                run_split "$p_name" "$p_rq" "$p_rl" "$p_tc" "$p_tq"
+            done
+            split_overall
+            ;;
         *) say "不明な試験 ${sc} は飛ばします。" ;;
     esac
 done
@@ -1091,12 +1512,17 @@ if [ -n "$LAST_P" ]; then
     done
 fi
 
-cleanup  # hugepages と共有メモリをここで戻す（EXIT でも呼ばれる）
+cleanup  # hugepages と共有メモリをここで戻す（EXIT でも呼ばれる）。メモリの記録もここで止める
+mem_summary "${OUT}/memory.csv" >"${OUT}/memory-summary.txt" 2>/dev/null
+rm -f "${OUT}/.phase"
+HAS_1B=0
+for sc in $SCENARIOS; do case "$sc" in P|F|B) HAS_1B=1 ;; esac; done
 
 # -----------------------------------------------------------------------------
 # 7) 判定のまとめ
 # -----------------------------------------------------------------------------
 {
+  if [ "$HAS_1B" -eq 1 ]; then
     hr
     say " 判定（ステップ1b の確認項目）"
     hr
@@ -1126,12 +1552,36 @@ cleanup  # hugepages と共有メモリをここで戻す（EXIT でも呼ばれ
     say "  成立した最大の系統数: ${MAX_OK}（STAGES=\"${STAGES}\"）"
     hr
     say "各試験の詳細: ${OUT}/{P*,F,B}/judge.txt、receiver.log、tx.log、consumer.log、consumer-events.txt、summary.txt、consumer.txt、status*.json、stats.jsonl、cpu.txt"
+  else
+    hr
+    say "単体試験（SDP、共有メモリ）: ${RESULT[U]}  ${REASON[U]}"
+  fi
+  if [ ${#SP_NAMES[@]} -gt 0 ]; then
+    hr
+    say " ステップ1c: MTL のスケジューラの分割（映像 4 系統＋音声、各 ${SPLIT_RUN_S} 秒、VM のループバック、kernel socket）"
+    hr
+    say "見る 3 点: 1. 4 系統とも 59.940/s（欠け 1% 以下、並びの乱れなし） 2. スケジューラが複数作られ系統が分散"
+    say "           3. 飽和なし（MTL の cpu busy ≤ ${MTL_BUSY_LIMIT}、カーネルのソケットの drops・RcvbufErrors が 0、スケジューラ"
+    say "              以外のスレッドと受け側が 90% 未満）。スケジューラのスレッドの CPU 使用率はビジーポーリングのため判定に使わない"
+    for n in "${SP_NAMES[@]}"; do
+        say ""
+        cat "${OUT}/S-${n}/split-summary.txt" 2>/dev/null
+    done
+    say ""
+    say "S の判定: ${S_RES}  ${S_NOTE}"
+    say "  構成ごと: $(for n in "${SP_NAMES[@]}"; do printf '%s=%s（1:%s 2:%s 3:%s 送信:%s） ' "$n" "${SP_RES[$n]}" "${SP_I1[$n]}" "${SP_I2[$n]}" "${SP_I3[$n]}" "$( [ "${SP_TXOK[$n]}" = 1 ] && echo OK || echo 不足 )"; done)"
+    say "各構成の詳細: ${OUT}/S-*/judge.txt、split-summary.txt、receiver.log、mtl-sch-receiver.txt、mtl-stat-receiver.txt、udp.txt、cpu-threads.txt、tx.log、mtl-sch-tx.txt"
+  fi
+    hr
+    say " hugepages と通常のメモリ（段階ごと。${OUT}/memory.csv を 1 秒ごとに記録）"
+    hr
+    cat "${OUT}/memory-summary.txt" 2>/dev/null
 } | tee "${OUT}/report.txt"
 
 say "保存先: ${OUT}"
 
 FAILS=0
-for x in "${RESULT[U]}" "$C1" "$F_C2" "$F_C3" "$F_C4" "$B_C5" "$C6"; do
-    case "$x" in FAIL|観測できず) FAILS=$((FAILS + 1)) ;; esac
+for x in "${RESULT[U]}" "$C1" "$F_C2" "$F_C3" "$F_C4" "$B_C5" "$C6" "$S_RES"; do
+    case "$x" in FAIL|観測できず|判定できず) FAILS=$((FAILS + 1)) ;; esac
 done
 [ "$FAILS" -eq 0 ] && exit 0 || exit 1

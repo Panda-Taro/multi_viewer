@@ -1,5 +1,5 @@
 /*
- * mtl-st2110-tx.c ― SDP どおりに ST2110-20／-30 を送る試験用の送信プログラム（ステップ1a・1b）
+ * mtl-st2110-tx.c ― SDP どおりに ST2110-20／-30 を送る試験用の送信プログラム（ステップ1a・1b・1c）
  *
  * ステップ0 追補4 の試験台（mtl-interlace-loopback.c）は送受信を 1 プロセスで行っていた。
  * ステップ1a では受信を受信部（receiver/ の mv-receiver）に置き換えるため、送信だけを
@@ -22,7 +22,8 @@
  *
  * 使い方:
  *   mtl-st2110-tx [--video-sdp [CH:]FILE]... [--audio-sdp FILE] [--port-a kernel:lo]
- *                 [--port-b NAME] [--legs auto|a|b|ab] [--seconds N] [--lcores LIST]
+ *                 [--port-b NAME] [--legs auto|a|b|ab] [--seconds N] [--lcores LIST | --cpus LIST]
+ *                 [--data-quota-mbs-per-sch MBPS]
  *                 [--stop-video CH@SEC]... [--mute-a-at SEC] [--unmute-a-at SEC] [--mute-port N]
  *                 [--mtl-log-level LEVEL] [--preflight] [--allow-non-loopback]
  *   --video-sdp は 4 回まで繰り返せる。CH（1〜4）を省くと、空いている小さい番号を順に使う。
@@ -30,6 +31,14 @@
  *   他の系統はそのまま送り続ける。受信部の系統ごとの独立の確認用。ステップ1b）。
  *   --mute-a-at は A系の宛先ポートを --mute-port（既定 39999）に付け替えて A系を受信側から
  *   消す（B系はそのまま）。2 ポートで送るときだけ意味がある（ST2022-7 の試験用）。
+ *   --cpus は、このプログラム全体（MTL のスレッドを含む）を指定した CPU に限定し、MTL の
+ *   スケジューラを lcore ではなく普通のスレッドとして動かす（MTL_FLAG_TASKLET_THREAD）。
+ *   VM の検証で受信部と同じ計算機で動かすとき、受信部が指定した lcore と取り合わないため
+ *   （ステップ1c）。MTL のプロセス間の lcore 管理は、DPDK が振り直した lcore 番号で使用中を
+ *   記録するため、2 つのプロセスがそれぞれ lcore を指定すると正しく避けられない。スレッドで
+ *   動かせば lcore を使わないので、その管理に載らない（receiver/src/mv_rx.h の lcores の説明）。
+ *   --data-quota-mbs-per-sch は MTL のスケジューラ 1 つあたりの帯域枠（受信部と同じ。送信の
+ *   映像は 1 系統 1294 Mbps × ポート数）。
  *
  * 終了コード: 0=正常 / 1=引数の誤り / 2=SDP を拒否 / 3=安全確認・MTL の失敗
  */
@@ -51,6 +60,7 @@
 #include <st_pipeline_api.h>
 
 #include "mv_netvsc_guard.h"
+#include "mv_sch_info.h"
 #include "mv_sdp.h"
 
 #define TX_LEG_MAX 2
@@ -69,6 +79,8 @@ struct tx_cfg {
   double mute_a_at, unmute_a_at;
   int mute_port;
   const char* lcores;
+  const char* cpus;   /* --cpus（プロセス全体の CPU。MTL のスケジューラはスレッドで動かす） */
+  uint32_t quota_mbs; /* --data-quota-mbs-per-sch（0＝MTL の既定） */
   int log_level;
   bool preflight, allow_non_loopback;
 };
@@ -160,7 +172,8 @@ static void usage(void) {
   printf(
       "使い方: mtl-st2110-tx [--video-sdp [CH:]FILE]... [--audio-sdp FILE] [--port-a kernel:lo]\n"
       "                      [--port-b NAME] [--legs auto|a|b|ab] [--seconds N]\n"
-      "                      [--lcores LIST] [--stop-video CH@SEC]... [--mute-a-at SEC]\n"
+      "                      [--lcores LIST | --cpus LIST] [--data-quota-mbs-per-sch MBPS]\n"
+      "                      [--stop-video CH@SEC]... [--mute-a-at SEC]\n"
       "                      [--unmute-a-at SEC] [--mute-port N] [--mtl-log-level LEVEL]\n"
       "                      [--preflight] [--allow-non-loopback]\n");
 }
@@ -250,6 +263,18 @@ static int parse_args(struct tx_cfg* c, int argc, char** argv) {
     } else if (!strcmp(a, "--lcores")) {
       NEEDV();
       c->lcores = v;
+    } else if (!strcmp(a, "--cpus")) {
+      NEEDV();
+      c->cpus = v;
+    } else if (!strcmp(a, "--data-quota-mbs-per-sch")) {
+      NEEDV();
+      char* end = NULL;
+      const unsigned long q = strtoul(v, &end, 10);
+      if (!*v || *end || q > 1000000ul) {
+        fprintf(stderr, "--data-quota-mbs-per-sch は 0〜1000000（Mbps）\n");
+        return -1;
+      }
+      c->quota_mbs = (uint32_t)q;
     } else if (!strcmp(a, "--mtl-log-level")) {
       NEEDV();
       static const char* names[] = {"debug", "info", "notice", "warning", "error", "crit"};
@@ -272,6 +297,10 @@ static int parse_args(struct tx_cfg* c, int argc, char** argv) {
       return -1;
     }
 #undef NEEDV
+  }
+  if (c->lcores && c->cpus) {
+    fprintf(stderr, "--lcores と --cpus は同時に指定できません（--cpus では lcore を使わない）\n");
+    return -1;
   }
   /* 系統番号を決める（省いたものは空いている小さい番号から） */
   bool used[TX_VIDEO_MAX + 1] = {false};
@@ -495,10 +524,21 @@ static int video_open(struct tx_ctx* c, struct tx_video* v) {
     fprintf(stderr, "映像 系統%d: st20p_tx_create に失敗しました\n", v->ch);
     return -1;
   }
-  printf("映像 系統%d の送信: %ux%u%s fps=%d packing=%s 1 枚 %zu バイト\n", v->ch, f->width, f->height,
-         f->interlace ? " interlace" : "", (int)o.fps,
-         o.transport_packing == ST20_PACKING_GPM ? "GPM" : "BPM", st20p_tx_frame_size(v->h));
+  printf("映像 系統%d の送信: %ux%u%s fps=%d packing=%s 1 枚 %zu バイト、MTL のスケジューラ sch %d\n", v->ch,
+         f->width, f->height, f->interlace ? " interlace" : "", (int)o.fps,
+         o.transport_packing == ST20_PACKING_GPM ? "GPM" : "BPM", st20p_tx_frame_size(v->h),
+         st20p_tx_get_sch_idx(v->h));
   return 0;
+}
+
+/* 送信側の MTL のスケジューラのスレッドと CPU（受信部と同じ形式。ステップ1c） */
+static void report_sch(void) {
+  struct mv_sch_thread t[MV_SCH_THREADS_MAX];
+  const int n = mv_sch_threads(t, MV_SCH_THREADS_MAX);
+  printf("送信側の MTL のスケジューラ: スレッド %d 本\n", n < 0 ? 0 : n);
+  for (int i = 0; i < n; i++)
+    printf("  sch %d: スレッド mtl_sch_%d（tid %d）動いてよい CPU %s、最後に動いた CPU %d\n", t[i].sch,
+           t[i].sch, t[i].tid, t[i].allowed, t[i].last_cpu);
 }
 
 /* ------------------------------------------------------------------------- */
@@ -686,6 +726,37 @@ int main(int argc, char** argv) {
     snprintf(lcores, sizeof(lcores), "%s", c.cfg.lcores);
     p.lcores = lcores;
   }
+  p.data_quota_mbs_per_sch = c.cfg.quota_mbs;
+  if (c.cfg.cpus) {
+    /* プロセス全体を指定の CPU に限定する（以後に作られるスレッドはこの affinity を引き継ぐ）。
+     * MTL は rte_eal_init を別スレッドで呼んで待つため（lib/src/dev/mt_dev.c の dev_eal_init_thread）、
+     * EAL が main lcore に固定するのはそのスレッドだけで、このスレッドの affinity は変わらない。
+     * スケジューラのスレッド（MTL_FLAG_TASKLET_THREAD）はセッションを作るときにこのスレッドから作られる */
+    cpu_set_t set;
+    char str[MV_CPULIST_LEN];
+    if (mv_cpulist_parse(c.cfg.cpus, &set) < 0) {
+      fprintf(stderr, "--cpus の形式が不正です: %s（例 4,5 や 4-5）\n", c.cfg.cpus);
+      return 1;
+    }
+    if (sched_setaffinity(0, sizeof(set), &set) != 0) {
+      fprintf(stderr, "--cpus %s に限定できません（%s）\n", c.cfg.cpus, strerror(errno));
+      return 3;
+    }
+    p.flags |= MTL_FLAG_TASKLET_THREAD;
+    mv_affinity_str(str, sizeof(str));
+    printf("CPU: 送信プログラム全体を CPU %s に限定（MTL のスケジューラは lcore ではなくスレッドとして動かす。"
+           "MTL のプロセス間の lcore 管理に載らない）\n",
+           str);
+  } else {
+    char str[MV_CPULIST_LEN];
+    mv_affinity_str(str, sizeof(str));
+    printf("CPU: %s（lcore %s。MTL のスケジューラは lcore で動く）\n", str,
+           c.cfg.lcores ? c.cfg.lcores : "は MTL に任せる");
+  }
+  if (c.cfg.quota_mbs)
+    printf("MTL のスケジューラ: 帯域枠 1 つあたり %u Mbps（--data-quota-mbs-per-sch で指定）\n", c.cfg.quota_mbs);
+  else
+    printf("MTL のスケジューラ: 帯域枠は MTL の既定\n");
 
   int ret = 3;
   uint64_t t0 = now_ns();
@@ -693,6 +764,11 @@ int main(int argc, char** argv) {
   if (!c.mt) {
     fprintf(stderr, "mtl_init に失敗しました\n");
     return 3;
+  }
+  {
+    char str[MV_CPULIST_LEN];
+    mv_affinity_str(str, sizeof(str));
+    printf("CPU: mtl_init の後の main スレッド: %s\n", str);
   }
   for (int k = 0; k < c.n_v; k++)
     if (c.v[k].s.on && video_open(&c, &c.v[k]) < 0) goto out;
@@ -711,13 +787,18 @@ int main(int argc, char** argv) {
   printf("］、音声 %s）\n", c.a.on ? "あり" : "なし");
 
   t0 = now_ns();
-  bool muted = false, unmuted = false;
+  bool muted = false, unmuted = false, sch_reported = false;
   uint64_t last_print = t0;
   while (!stopped()) {
     struct timespec ts = {0, 50 * 1000 * 1000};
     nanosleep(&ts, NULL);
     const double el = (double)(now_ns() - t0) / 1e9;
     if (el >= c.cfg.seconds) break;
+    if (!sch_reported && el >= 1.0) {
+      /* スケジューラのスレッドは動き出してから名前が付くため、少し待ってから読む */
+      report_sch();
+      sch_reported = true;
+    }
     if (!muted && c.cfg.mute_a_at >= 0 && el >= c.cfg.mute_a_at) {
       mute_a(&c, true);
       muted = true;

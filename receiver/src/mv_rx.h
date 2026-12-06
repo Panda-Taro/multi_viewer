@@ -1,5 +1,5 @@
 /*
- * mv_rx.h ― ST2110-20/-30 受信の中核（MultiViewer 受信部、ステップ1a・1b）
+ * mv_rx.h ― ST2110-20/-30 受信の中核（MultiViewer 受信部、ステップ1a・1b・1c）
  *
  * 映像 4 系統（st20p、系統 1〜4 は固定。FR-VID-06）＋音声 1 系統（st30p）を、1 つの MTL
  * インスタンスで直接受信する（付録B）。
@@ -17,6 +17,11 @@
  * 合成部への受け渡し（ステップ1b）: 受信したフィールドは共有メモリ（mv_ipc.h）へ 1 回だけ
  * 複写して公開する。合成部は自分の時計でそこから最新を取りにくる（プル型）。
  * 統計と状態は JSON ファイル（status_json）に現在値として公開する（ステップ4・5 が読む）。
+ *
+ * MTL のスケジューラ（ステップ1c）: セッションを載せるスケジューラ（lcore に固定された 1 本の
+ * スレッド）を、帯域枠（data_quota_mbs_per_sch）で分けられる。既定は MTL のまま（全系統が 1 つ）。
+ * どの系統がどのスケジューラに載り、そのスレッドがどの CPU で動くかをログと summary に出す。
+ * MTL の初期化設定であり、合成部への受け渡し（付録B-2）には影響しない。
  *
  * 内部コールバック（mv_field_cb／mv_audio_cb）は観察用（フィールドのログ・保存）。
  * コールバックに渡したバッファは戻った直後に MTL へ返すため、保持したい場合は複製すること。
@@ -98,10 +103,25 @@ struct mv_rx_config {
   bool audio_ptime_fallback; /* SDP の ptime と実ストリームが食い違うとき作り直すか（IF-AUD-04） */
   int path_diff;           /* 経路差の計測: -1=自動（2 系統のとき有効）／0=無効／1=有効 */
   int video_framebuffers;  /* st20p の framebuff_cnt */
-  /* MTL に渡す lcore の一覧（"" で MTL に任せる。既定）。MTL v26.09 は DPDK 25.11 以降で
-   * --remap-lcore-ids を付けるため、ここに書いた番号は DPDK の中で 0 から振り直される。
-   * MTL のプロセス間の lcore 管理（共有メモリ）は振り直し後の番号で行われるので、
-   * 複数の MTL プロセスを同時に動かすときは指定しないこと（lib/src/dev/mt_dev.c、mt_sch.c） */
+  /* MTL のスケジューラ（ステップ1c。付録Bの「早期に決めるべき事項」7）。
+   * スケジューラ 1 つあたりの帯域枠（Mbps）。MTL の mtl_init_params.data_quota_mbs_per_sch に
+   * そのまま渡す。0 で MTL の既定（1080p59.94 10bit の帯域 × 12 ＝ 31,068 Mbps。映像 4 系統と
+   * 音声がすべて 1 つのスケジューラに載る）。
+   * 0 以外を指定すると、セッションの枠は「映像の帯域 × ポート数」（1080i59.94 10bit なら
+   * 1,294 Mbps × ポート数）、音声は「帯域枠 / 1000」になり、MTL は系統を作る順（系統1〜4、音声）に、
+   * 枠の合計が帯域枠を超えない既存のスケジューラへ、無ければ新しいスケジューラへ載せる
+   * （lib/src/mt_sch.c の mt_sch_get_by_socket、st_rx_video_session.c の st20_rx_create_with_mask）。
+   * スケジューラ 1 つは lcore 1 つ（CPU 1 つ）をビジーポーリングで占有する */
+  uint32_t data_quota_mbs_per_sch;
+  /* MTL に渡す lcore の一覧（"" で MTL に任せる。既定）。MTL は EAL に「-l 0,<一覧>」と
+   * --remap-lcore-ids を渡す（v26.09 の lib/src/dev/mt_dev.c）。DPDK の lcore 番号は CPU の
+   * 小さい順に 0 から振り直され、0（CPU 0）が main lcore、スケジューラは 1 以降＝一覧の CPU を
+   * 小さい順に使う。
+   * MTL のプロセス間の lcore 管理（System V 共有メモリ。lib/src/mt_sch.c の mt_sch_get_lcore）は、
+   * この振り直した lcore 番号で使用中かを記録する。同じ計算機で lcore を使う MTL のプロセスが
+   * 2 つあると、番号が同じでも CPU が違う（逆に番号が違っても CPU が同じ）ことが起こり、
+   * 取り合いを正しく避けられない。lcore を使う MTL のプロセスが受信部だけのとき（本番。VM の
+   * 検証では送信側をスレッドで動かす）に指定すること */
   char lcores[128];
   double duration_s;       /* 指定秒数で終了（0 で無期限） */
   int mtl_log_level;       /* enum mtl_log_level の値 */

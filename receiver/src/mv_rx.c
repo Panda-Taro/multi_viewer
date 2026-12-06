@@ -15,6 +15,10 @@
  * 受信を止めない（FR-PTP-07 と同じ方針）。
  *
  * MTL から取れないものは推定せず「取得不可」と出す（FR-CHK-25 と同じ方針）。
+ *
+ * MTL のスケジューラ（ステップ1c）: 帯域枠（data_quota_mbs_per_sch）を MTL に渡し、系統ごとに
+ * 載ったスケジューラ（st20p_rx_get_sch_idx）と、スケジューラのスレッドの CPU（mv_sch_info.h）を
+ * ログと summary に出す。音声のスケジューラ番号は MTL が公開していないため推定しない。
  */
 #define _GNU_SOURCE
 #include "mv_rx.h"
@@ -22,6 +26,7 @@
 #include <errno.h>
 #include <inttypes.h>
 #include <pthread.h>
+#include <sched.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -30,8 +35,11 @@
 #include <unistd.h>
 
 #include <mtl_api.h>
+#include <st20_api.h>
 #include <st30_pipeline_api.h>
 #include <st_pipeline_api.h>
+
+#include "mv_sch_info.h"
 
 #define MV_POLL_MS 100
 #define MV_BLOCK_TIMEOUT_NS (200ull * 1000ull * 1000ull)
@@ -39,6 +47,12 @@
 #define MV_SCHED_MAX 16
 #define NS_PER_MS 1000000ull
 #define NS_PER_S 1000000000ull
+/* MTL v26.09 の既定値（内部ヘッダ lib/src/st2110/st_header.h、lib/src/mt_main.c）。
+ * 帯域枠の既定＝1080p59.94 10bit の帯域 × MV_MTL_QUOTA_1080P_PER_SCH、
+ * 枠を指定しないときの受信映像の枠＝帯域 × 12 / 8（DMA を使わない場合の補正）、
+ * 音声の枠＝帯域枠 / MV_MTL_RX_AUDIO_PER_SCH */
+#define MV_MTL_QUOTA_1080P_PER_SCH 12
+#define MV_MTL_RX_AUDIO_PER_SCH 1000
 
 /* ------------------------------------------------------------------------- */
 /* 内部の型                                                                    */
@@ -120,6 +134,8 @@ struct vch {
   bool have_mtl;
   uint64_t dump_prev_fields, dump_prev_t;
   int sessions;                  /* セッションを作った回数 */
+  int mtl_sch;                   /* 載った MTL のスケジューラ（st20p_rx_get_sch_idx。無ければ -1） */
+  int mtl_quota_mbs;             /* MTL がこの系統に数える帯域枠（Mbps。計算できなければ -1） */
 };
 
 struct ach {
@@ -153,6 +169,7 @@ struct ach {
   bool have_mtl;
   uint64_t dump_prev_frames, dump_prev_t;
   int sessions;
+  int mtl_quota_mbs; /* MTL が音声に数える帯域枠（Mbps）。スケジューラ番号は MTL が公開していない */
 };
 
 struct sched_item {
@@ -180,6 +197,13 @@ struct mv_rx {
   bool status_dirty;
   uint64_t status_next;
   uint64_t status_writes, status_errors;
+  /* MTL のスケジューラ（ステップ1c） */
+  uint32_t quota_limit_mbs;      /* 1 スケジューラあたりの帯域枠（指定値、または MTL の既定） */
+  char affinity[MV_CPULIST_LEN]; /* mtl_init の前のプロセスの CPU affinity（EAL が lcore を作る元） */
+  char affinity_after[MV_CPULIST_LEN]; /* mtl_init の後の main スレッドの affinity（MTL は rte_eal_init を
+                                        * 別スレッドで呼ぶので変わらないはず。以後に作る受信スレッド・監視は
+                                        * これを引き継ぐ） */
+  uint64_t sch_report_at;        /* スケジューラの配置をログに出す時刻（0 なら予定なし） */
 };
 
 /* ------------------------------------------------------------------------- */
@@ -538,6 +562,19 @@ static int video_open(struct vch* v) {
          v->label, f->width, f->height, f->interlace ? "（interlace、フィールド単位）" : "",
          (int)o.fps, st20_fmt_name(o.transport_fmt), st20p_rx_frame_size(v->h),
          v->tp ? "有効" : "無効");
+  /* MTL がこの系統に数える帯域枠（st20_rx_create_with_mask と同じ計算）と、載ったスケジューラ */
+  uint64_t bps = 0;
+  v->mtl_quota_mbs = -1;
+  if (st20_get_bandwidth_bps((int)f->width, (int)f->height, o.transport_fmt, o.fps, o.interlaced, &bps) == 0)
+    v->mtl_quota_mbs = (int)(bps / (1000 * 1000)) * v->n_sp;
+  v->mtl_sch = st20p_rx_get_sch_idx(v->h);
+  if (rx->cfg.data_quota_mbs_per_sch)
+    printf("%s: MTL のスケジューラ sch %d に載った（この系統の帯域枠 %d Mbps＝帯域 × ポート %d）\n",
+           v->label, v->mtl_sch, v->mtl_quota_mbs, v->n_sp);
+  else
+    printf("%s: MTL のスケジューラ sch %d に載った（この系統の帯域枠 %d Mbps。帯域枠を指定しないため、"
+           "MTL はこれを 12/8 倍して数える）\n",
+           v->label, v->mtl_sch, v->mtl_quota_mbs);
   return 0;
 }
 
@@ -753,6 +790,12 @@ static int audio_open(struct ach* a) {
          "（%.3f ms、%u バイト）\n",
          f->bits, f->clock, f->channels, a->ptime_us, a->pkt_size, a->ppf,
          (double)a->ppf * a->ptime_us / 1000.0, a->fb_size);
+  /* 音声の枠は「帯域枠 / 1000」（st30_rx_create）。載ったスケジューラの番号を返す API は無いため、
+   * MTL のログ「st30_rx_create(sch,session), succ on …」の sch を見る（推定はしない） */
+  a->mtl_quota_mbs = (int)(rx->quota_limit_mbs / MV_MTL_RX_AUDIO_PER_SCH);
+  printf("音声: MTL の帯域枠 %d Mbps（スケジューラの番号は MTL が公開していないため、MTL のログの"
+         "「st30_rx_create(sch,session), succ on …」の sch で確かめる）\n",
+         a->mtl_quota_mbs);
   return 0;
 }
 
@@ -944,6 +987,8 @@ static int video_apply(struct vch* v) {
           ret = -1;
         } else {
           ret = 0;
+          /* 受信中に作ったセッションは、新しいスケジューラができたかもしれないので配置を出し直す */
+          if (rx->running) rx->sch_report_at = now_ns() + NS_PER_S;
         }
       }
     }
@@ -1030,6 +1075,7 @@ static int audio_apply(struct ach* a) {
           ret = -1;
         } else {
           ret = 0;
+          if (rx->running) rx->sch_report_at = now_ns() + NS_PER_S;
         }
       }
     }
@@ -1719,6 +1765,7 @@ static void summary_video(FILE* f, struct vch* v) {
           k, s.ipc_published, k, s.ipc_oversize, k,
           s.ipc_published ? (double)s.copy_ns_sum / (double)s.ipc_published / 1e6 : 0.0, k,
           (double)s.copy_ns_max / 1e6);
+  fprintf(f, "%s.mtl.sch=%d\n%s.mtl.quota_mbs=%d\n", k, v->mtl_sch, k, v->mtl_quota_mbs);
 }
 
 static void summary_audio(FILE* f, struct ach* a) {
@@ -1758,6 +1805,28 @@ static void summary_audio(FILE* f, struct ach* a) {
   fprintf(f, "audio.path_diff=unavailable\n");
   fprintf(f, "audio.ipc.published=%" PRIu64 "\naudio.ipc.split_blocks=%" PRIu64 "\n", s.ipc_published,
           s.ipc_split);
+  fprintf(f, "audio.mtl.quota_mbs=%d\n", a->mtl_quota_mbs);
+}
+
+/* MTL のスケジューラ（ステップ1c）。スケジューラのスレッドは MTL の後片付けまで残るため、
+ * 終了時（セッションを解放する前）に読み直す */
+static void summary_sch(FILE* f, struct mv_rx* rx) {
+  fprintf(f,
+          "mtl.data_quota_mbs_per_sch=%u\nmtl.quota_limit_mbs=%u\nmtl.lcores=%s\nmtl.affinity_before_init=%s\n"
+          "mtl.affinity_after_init=%s\n",
+          rx->cfg.data_quota_mbs_per_sch, rx->quota_limit_mbs, rx->cfg.lcores, rx->affinity,
+          rx->affinity_after);
+  if (!rx->mt) return;
+  struct mtl_var_info vi;
+  memset(&vi, 0, sizeof(vi));
+  if (mtl_get_var_info(rx->mt, &vi) == 0)
+    fprintf(f, "mtl.sch_cnt=%d\nmtl.lcore_cnt=%d\n", (int)vi.sch_cnt, (int)vi.lcore_cnt);
+  struct mv_sch_thread t[MV_SCH_THREADS_MAX];
+  const int n = mv_sch_threads(t, MV_SCH_THREADS_MAX);
+  fprintf(f, "mtl.sch_threads=%d\n", n);
+  for (int i = 0; i < n; i++)
+    fprintf(f, "mtl.sch%d.tid=%d\nmtl.sch%d.cpus_allowed=%s\nmtl.sch%d.last_cpu=%d\n", t[i].sch, t[i].tid,
+            t[i].sch, t[i].allowed, t[i].sch, t[i].last_cpu);
 }
 
 static void write_summary(struct mv_rx* rx) {
@@ -1772,9 +1841,59 @@ static void write_summary(struct mv_rx* rx) {
           rx->cfg.ipc_prefix, rx->epoch);
   fprintf(f, "status.path=%s\nstatus.writes=%" PRIu64 "\nstatus.errors=%" PRIu64 "\n",
           rx->cfg.status_json, rx->status_writes, rx->status_errors);
+  summary_sch(f, rx);
   for (int c = 0; c < MV_VIDEO_CH_MAX; c++) summary_video(f, &rx->v[c]);
   summary_audio(f, &rx->a);
   fclose(f);
+}
+
+/* ------------------------------------------------------------------------- */
+/* MTL のスケジューラの配置（ステップ1c）                                       */
+/* ------------------------------------------------------------------------- */
+/* スケジューラ s に載っている映像の系統を「映像 系統1、映像 系統2」の形で */
+static void sch_channels(const struct mv_rx* rx, int s, char* buf, size_t n) {
+  size_t off = 0;
+  buf[0] = '\0';
+  for (int c = 0; c < MV_VIDEO_CH_MAX && off < n; c++) {
+    const struct vch* v = &rx->v[c];
+    if (!v->on || v->mtl_sch != s) continue;
+    const int w = snprintf(buf + off, n - off, "%s映像 系統%d", off ? "、" : "", v->ch);
+    if (w < 0) break;
+    off += (size_t)w;
+  }
+  if (!buf[0]) snprintf(buf, n, "映像なし");
+}
+
+/* どのスケジューラがいくつあり、どの系統が載り、そのスレッドがどの CPU で動くか。
+ * 1b の検証スクリプトの「最後に動いた CPU／動いてよい CPU」と同じ値（/proc から読む） */
+static void sch_report(struct mv_rx* rx) {
+  struct mtl_var_info vi;
+  memset(&vi, 0, sizeof(vi));
+  const int vr = mtl_get_var_info(rx->mt, &vi);
+  struct mv_sch_thread t[MV_SCH_THREADS_MAX];
+  const int n = mv_sch_threads(t, MV_SCH_THREADS_MAX);
+  ev(rx, "MTL のスケジューラの配置: %s%d 個（使用中の lcore %d 個）、スレッド %d 本。帯域枠 1 つあたり %u Mbps（%s）",
+     vr < 0 ? "取得できず " : "", (int)vi.sch_cnt, (int)vi.lcore_cnt, n < 0 ? 0 : n, rx->quota_limit_mbs,
+     rx->cfg.data_quota_mbs_per_sch ? "data-quota-mbs-per-sch で指定" : "MTL の既定");
+  for (int i = 0; i < n; i++) {
+    char chs[192];
+    sch_channels(rx, t[i].sch, chs, sizeof(chs));
+    printf("  sch %d: スレッド mtl_sch_%d（tid %d）動いてよい CPU %s、最後に動いた CPU %d。%s\n", t[i].sch,
+           t[i].sch, t[i].tid, t[i].allowed, t[i].last_cpu, chs);
+  }
+  for (int c = 0; c < MV_VIDEO_CH_MAX; c++) {
+    const struct vch* v = &rx->v[c];
+    if (!v->on) continue;
+    bool found = false;
+    for (int i = 0; i < n; i++)
+      if (t[i].sch == v->mtl_sch) found = true;
+    if (!found)
+      printf("  %s: sch %d（そのスレッド mtl_sch_%d が見つからない）\n", v->label, v->mtl_sch, v->mtl_sch);
+  }
+  if (rx->a.on)
+    printf("  音声: スケジューラの番号は MTL が公開していない（MTL のログの「st30_rx_create(sch,session), "
+           "succ on …」の sch を参照）\n");
+  fflush(stdout);
 }
 
 /* ------------------------------------------------------------------------- */
@@ -1795,11 +1914,14 @@ int mv_rx_create(const struct mv_rx_config* cfg, struct mv_rx** out) {
     snprintf(v->label, sizeof(v->label), "映像 系統%d", v->ch);
     v->cstate = MV_IPC_CH_UNCONFIGURED;
     v->ipc.fd = -1;
+    v->mtl_sch = -1;
+    v->mtl_quota_mbs = -1;
     pthread_mutex_init(&v->mu, NULL);
   }
   rx->a.rx = rx;
   rx->a.cstate = MV_IPC_CH_UNCONFIGURED;
   rx->a.ipc.fd = -1;
+  rx->a.mtl_quota_mbs = -1;
   pthread_mutex_init(&rx->a.mu, NULL);
 
   if (!cfg->port[MV_LEG_A][0] && !cfg->port[MV_LEG_B][0]) {
@@ -1879,11 +2001,42 @@ int mv_rx_create(const struct mv_rx_config* cfg, struct mv_rx** out) {
     snprintf(rx->lcores, sizeof(rx->lcores), "%s", cfg->lcores);
     p.lcores = rx->lcores;
   }
+  /* MTL のスケジューラ（ステップ1c）。0 なら MTL の既定のまま（既定の動作は変えない） */
+  p.data_quota_mbs_per_sch = cfg->data_quota_mbs_per_sch;
+  rx->quota_limit_mbs =
+      cfg->data_quota_mbs_per_sch
+          ? cfg->data_quota_mbs_per_sch
+          : (uint32_t)(MV_MTL_QUOTA_1080P_PER_SCH * st20_1080p59_yuv422_10bit_bandwidth_mps());
+  mv_affinity_str(rx->affinity, sizeof(rx->affinity));
+  if (cfg->data_quota_mbs_per_sch)
+    printf("MTL のスケジューラ: 帯域枠 1 つあたり %u Mbps（data-quota-mbs-per-sch で指定）。系統の枠の合計が"
+           "これを超えると次のスケジューラに載る（スケジューラ 1 つ＝lcore 1 つをビジーポーリングで占有）\n",
+           rx->quota_limit_mbs);
+  else
+    printf("MTL のスケジューラ: 帯域枠は MTL の既定（1 つあたり %u Mbps＝1080p59.94 10bit の帯域 × %d。"
+           "1080i59.94 の映像 4 系統と音声は 1 つのスケジューラに載る）\n",
+           rx->quota_limit_mbs, MV_MTL_QUOTA_1080P_PER_SCH);
+  if (cfg->lcores[0])
+    printf("lcore: %s を指定（MTL は EAL に「-l 0,%s」と --remap-lcore-ids を渡す。lcore 0＝CPU 0 は DPDK の "
+           "main lcore で、スケジューラは指定した CPU のうち 0 以外を小さい順に使う）\n",
+           cfg->lcores, cfg->lcores);
+  else
+    printf("lcore: 指定なし（MTL に任せる。EAL はこのプロセスの CPU affinity %s から lcore を作り、"
+           "スケジューラは空いている lcore を小さい順に使う）\n",
+           rx->affinity);
   rx->mt = mtl_init(&p);
   if (!rx->mt) {
     fprintf(stderr, "mtl_init に失敗しました（hugepages・lcore の不足、ポート名の誤り等。MTL のログを参照）\n");
     goto fail;
   }
+  /* DPDK の rte_eal_init は呼んだスレッドを main lcore の CPU に固定するが、MTL はそれを別スレッドで呼んで
+   * 待つ（lib/src/dev/mt_dev.c の dev_eal_init_thread）。受信部の main スレッドの affinity は変わらず、
+   * この後に作る受信スレッド（映像・音声の取り出しと共有メモリへの書き込み）と監視はそれを引き継ぐ。
+   * つまり受信スレッドはスケジューラの CPU にも載りうる（CPU の割り振りはステップ2で決める） */
+  mv_affinity_str(rx->affinity_after, sizeof(rx->affinity_after));
+  printf("CPU: mtl_init の後の受信部の main スレッド: %s（映像・音声の受信スレッドと監視はこの範囲で動く。"
+         "固定するのは MTL のスケジューラのスレッドだけ）\n",
+         rx->affinity_after);
   if (cfg->stats_json[0]) {
     rx->json = fopen(cfg->stats_json, "a");
     if (!rx->json) fprintf(stderr, "統計の JSON ファイルを開けません: %s\n", cfg->stats_json);
@@ -1957,6 +2110,8 @@ int mv_rx_run(struct mv_rx* rx, volatile sig_atomic_t* stop) {
   write_status(rx, t0, true);
   rx->status_next = t0 + (uint64_t)rx->cfg.status_interval_ms * NS_PER_MS;
   rx->status_dirty = false;
+  /* スケジューラのスレッドは MTL が動かし始めてから名前を付けるため、少し待ってから読む */
+  rx->sch_report_at = t0 + NS_PER_S;
 
   const uint64_t interval = (uint64_t)(rx->cfg.stats_interval_s * 1e9);
   const uint64_t end = rx->cfg.duration_s > 0 ? t0 + (uint64_t)(rx->cfg.duration_s * 1e9) : 0;
@@ -1968,6 +2123,10 @@ int mv_rx_run(struct mv_rx* rx, volatile sig_atomic_t* stop) {
     poll_streams(rx, now);
     audio_fallback_check(rx, now);
     run_schedule(rx, now);
+    if (rx->sch_report_at && now >= rx->sch_report_at) {
+      rx->sch_report_at = 0;
+      sch_report(rx);
+    }
     if (rx->status_dirty || now >= rx->status_next) {
       write_status(rx, now, true);
       rx->status_dirty = false;

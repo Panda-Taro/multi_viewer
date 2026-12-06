@@ -1,9 +1,10 @@
-# receiver ― ST 2110 受信部（ステップ1a・1b）
+# receiver ― ST 2110 受信部（ステップ1a・1b・1c）
 
 映像 4 系統（ST 2110-20、系統 1〜4）と音声 1 系統（ST 2110-30）を、ST 2022-7 の A 系／B 系で受信する単体プロセス `mv-receiver` です。MTL のパイプライン API（`st20p`／`st30p`）を直接使います（要件定義書 付録B）。
 
 - **ステップ1a**: 受信の中核（SDP の解釈、受信、ST 2022-7、受信状態、統計）
 - **ステップ1b**: 4 系統化、**合成部への受け渡し（共有メモリ）**、**状態と統計の公開（JSON）**、検証用の受け側 `mv-ipc-consumer`
+- **ステップ1c**: **MTL のスケジューラの分割**（`data-quota-mbs-per-sch`）、lcore の明示、どのスケジューラにどの系統が載りどの CPU で動くかのログ（付録B「早期に決めるべき事項」7）
 
 合成・エンコード（ステップ2）、NMOS（ステップ4）、REST API・WebGUI・設定ストア（ステップ4・5）、systemd ユニット（ステップ7）は後続のステップで実装します。
 
@@ -15,6 +16,7 @@
 | `src/mv_rx.[ch]` | 受信の中核（MTL の初期化、系統ごとの st20p、st30p、受信状態、統計、状態 JSON） |
 | `src/mv_ipc.[ch]` | **受信部 → 合成部の共有メモリ**（配置の取り決め、書き手・読み手の関数。libc のみ） |
 | `src/mv_netvsc_guard.[ch]` | Hyper-V 上で MTL を初期化する前の安全確認（付録F-4） |
+| `src/mv_sch_info.[ch]` | MTL のスケジューラのスレッド（`mtl_sch_N`）の「動いてよい CPU」「最後に動いた CPU」を `/proc/self/task` から読む。CPU の一覧（`1,3-5`）の解釈と表示（ステップ1c） |
 | `src/main.c` | `mv-receiver`（設定の読み込み、系統ごとの SDP の検証、観察用のコールバック） |
 | `tools/mv-sdp-check.c` | `mv-sdp-check`（SDP の解釈と受理判定だけを行う。MTL 不要） |
 | `tools/mv-ipc-consumer.c` | `mv-ipc-consumer`（共有メモリを合成部と同じ読み方で読む検証用の受け側。MTL 不要） |
@@ -66,6 +68,40 @@ status-json = /run/multiviewer/receiver-status.json
 ```
 
 オプションの一覧は `mv-receiver --help` で表示します。終了コードは 0＝設定した系統がすべて受信を開始できた、1＝引数・設定の誤り等、2＝拒否した SDP がある（他の系統は受信した）、3＝安全確認で中止・MTL の初期化に失敗・受信を開始できなかった系統がある です。
+
+## MTL のスケジューラ（ステップ1c）
+
+MTL は受信セッションを「スケジューラ」に載せます。スケジューラ 1 つは 1 本のスレッド（`mtl_sch_N`）で、lcore（1 つの CPU）に固定され、**ビジーポーリングでその CPU を占有します**。MTL はセッションごとに帯域枠を数え、スケジューラの帯域枠の上限を超えるまで同じスケジューラに載せます（先頭から順に、入るところへ）。
+
+| 設定（コマンドライン／設定ファイル） | 既定 | 内容 |
+|---|---|---|
+| `--data-quota-mbs-per-sch MBPS`／`data-quota-mbs-per-sch = MBPS`（`data_quota_mbs_per_sch` も可） | 0（MTL の既定） | スケジューラ 1 つあたりの帯域枠。**0 なら MTL の既定のまま（既定の動作は 1b と同じ）**。MTL の既定は 1080p59.94 10bit の帯域 × 12 ＝ 31,068 Mbps で、映像 4 系統と音声は 1 つのスケジューラに載る |
+| `--lcores LIST`／`lcores = LIST` | 空（MTL に任せる） | MTL に渡す lcore（例 `1-2`）。MTL は EAL に `-l 0,<LIST>` と `--remap-lcore-ids` を渡す。CPU 0 は DPDK の main lcore で、スケジューラは LIST の CPU を小さい順に使う。**LIST に 0 を含めないこと** |
+
+帯域枠の目安（1080i59.94 10bit。1 系統の枠は帯域 × ポート数 ＝ 1,294 Mbps × ポート数。音声の枠は「帯域枠 ÷ 1000」）:
+
+| 分け方 | 1 ポート（kernel socket、VM の検証） | 2 ポート（ST 2022-7、本番） |
+|---|---|---|
+| 1 つのスケジューラに 2 系統（スケジューラ 2 個） | `2600` | `5200` |
+| 1 つのスケジューラに 1 系統（スケジューラ 4 個） | `1300` | `2600` |
+
+- スケジューラの数だけ lcore（CPU）が要ります。`--lcores` を指定するなら、スケジューラの数以上の CPU を並べてください（足りないとセッションの作成に失敗します）
+- 4 系統を 3 つのスケジューラに均等に分けることはできません（同じ帯域の系統が先頭から詰められるため）
+- **`--lcores` は、その計算機で lcore を使う MTL のプロセスが受信部だけのときに指定してください。** MTL はプロセス間の lcore の使用中を、DPDK が振り直した lcore の番号で共有メモリに記録します。2 つのプロセスがそれぞれ lcore を指定すると、番号が同じでも CPU が違う（または逆）ことが起き、正しく避けられません。VM の検証では、送信プログラムを `--cpus`（lcore を使わずスレッドで動かす）にしています
+- **CPU に固定されるのは MTL のスケジューラのスレッドだけです。** DPDK の `rte_eal_init` は呼んだスレッドを main lcore に固定しますが、MTL はそれを別スレッドで呼んで待つため（`lib/src/dev/mt_dev.c` の `dev_eal_init_thread`）、受信部の main スレッドと、その後に作る映像・音声の受信スレッド（共有メモリへの書き込み）・監視は、起動時の CPU の範囲（既定はすべての CPU）で動きます。スケジューラの CPU に載ることもありえます（ログの「CPU: mtl_init の後の受信部の main スレッド」と summary の `mtl.affinity_after_init`）。本番での CPU の割り振りはステップ2で決めます
+
+ログ（標準出力）に次を出します。
+
+- 起動時: 帯域枠（指定か既定か）、lcore の指定、`mtl_init` の前後の CPU
+- 系統ごと: `映像 系統N: MTL のスケジューラ sch K に載った（この系統の帯域枠 …）`。音声は番号を返す API が無いため、MTL のログの `st30_rx_create(sch,session), succ on …` を見ます
+- 受信開始の約 1 秒後（と、系統の有効化のたびに）: `MTL のスケジューラの配置: N 個（使用中の lcore M 個）、スレッド n 本` と、スケジューラごとに `sch K: スレッド mtl_sch_K（tid T）動いてよい CPU c、最後に動いた CPU c'。映像 系統1、映像 系統2`
+- MTL 自身のログ（info 以上）: `sch_request(N)`、`st20_rx_create_with_mask, succ on sch N session M`、`sch_start(N), succ on lcore L`、10 秒ごとの `SCH(N:sch_N): … avg loop X ns` と `RX_VIDEO_SESSION(N,M): … cpu busy X`
+
+**スケジューラのスレッドの CPU 使用率は、負荷にかかわらず 100% 前後に見えます**（ビジーポーリング。1b の 1 系統でも 101.5%）。追いついているかは、MTL の `cpu busy`（スケジューラの 1 周の平均時間 ÷（パケット間隔 × 3）× 100。MTL は 95 を超えると「忙しい」とみなす）、カーネルのソケットが捨てたパケット（`/proc/net/udp` の drops、`/proc/net/snmp` の `RcvbufErrors`。kernel socket の場合）、欠けたフィールドで判断します。
+
+summary（`--summary`）に `mtl.data_quota_mbs_per_sch`、`mtl.quota_limit_mbs`、`mtl.lcores`、`mtl.affinity_before_init`、`mtl.affinity_after_init`、`mtl.sch_cnt`、`mtl.lcore_cnt`、`mtl.sch_threads`、`mtl.schK.tid`／`cpus_allowed`／`last_cpu`、`videoN.mtl.sch`、`videoN.mtl.quota_mbs`、`audio.mtl.quota_mbs` を出します。
+
+スケジューラの分割は MTL 内部の割り当てだけを変えます。**合成部への受け渡し（付録B-2、共有メモリの配置）は変わりません。**
 
 ## 合成部への受け渡し（共有メモリ）
 
@@ -190,3 +226,4 @@ mv-ipc-consumer --prefix multiviewer --channels 1,2,3,4 --duration 30 --summary 
 | 系統ごとの損失・補完、経路差、採用割合（取れない値は「取得不可」） | `FR-GUI-15`、`FR-CHK-22`、`FR-CHK-25`（表示の素地） |
 | 状態と統計の公開（ステップ4・5 が読む） | `FR-GUI-11`、`FR-GUI-15`、`FR-API-06`（素地） |
 | SDP と実ストリームの ptime の食い違い時に実ストリームを優先 | `IF-AUD-04` |
+| MTL のスケジューラの分割（帯域枠の設定、lcore の明示、配置のログ） | 付録B「早期に決めるべき事項」7、付録F-7 |

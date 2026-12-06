@@ -1,5 +1,5 @@
 /*
- * mv-receiver ― MultiViewer 受信部（ステップ1a・1b）の単体プロセス
+ * mv-receiver ― MultiViewer 受信部（ステップ1a・1b・1c）の単体プロセス
  *
  * 映像 4 系統（系統 1〜4。番号は固定、FR-VID-06）＋音声 1 系統の ST2110 ストリームを、
  * SDP ファイルと最小限のオプション（または設定ファイル）で、ST2022-7 の A系／B系で受信する。
@@ -124,8 +124,14 @@ static void usage(FILE* o) {
           "    --audio-ptime-fallback on|off  SDP の ptime と実ストリームが食い違うとき作り直す（既定 on）\n"
           "    --path-diff auto|on|off 経路差の計測（タイミングパーサ。既定 auto＝2 系統のとき on）\n"
           "    --video-framebuffers N  映像の受信バッファ数（既定 3）\n"
-          "    --lcores LIST           MTL に渡す lcore（既定は MTL に任せる。複数の MTL プロセスを\n"
-          "                            同時に動かすときは指定しない。mv_rx.h の説明を参照）\n"
+          "  MTL のスケジューラ（ステップ1c。付録Bの「早期に決めるべき事項」7）\n"
+          "    --data-quota-mbs-per-sch MBPS  スケジューラ 1 つあたりの帯域枠（既定 0＝MTL の既定。全系統が\n"
+          "                            1 つに載る）。1080i59.94 10bit の映像は 1 系統 1294 Mbps × ポート数、\n"
+          "                            音声は 帯域枠/1000 として、作る順（系統1〜4、音声）に詰めて載る。\n"
+          "                            例: 1 ポートで 2 系統ずつ＝2600、1 系統ずつ＝1300（2 ポートなら倍）\n"
+          "    --lcores LIST           MTL に渡す lcore（例 1,2。既定は MTL に任せる）。スケジューラは\n"
+          "                            指定した CPU のうち 0 以外を小さい順に使う。lcore を使う MTL の\n"
+          "                            プロセスが他にあるときは指定しない（mv_rx.h の説明を参照）\n"
           "    --duration SEC          指定秒数で終了（既定 0＝Ctrl-C まで）\n"
           "    --mtl-log-level LEVEL   debug|info|notice|warning|error|crit（既定 info）\n"
           "  検証用\n"
@@ -308,6 +314,10 @@ static int apply(struct opts* o, const char* key, const char* val, char* err, si
       BAD("path-diff は auto|on|off");
   } else if (!strcmp(key, "video-framebuffers")) {
     if (!parse_int(val, 2, 16, &c->video_framebuffers)) BAD("video-framebuffers は 2〜16");
+  } else if (!strcmp(key, "data-quota-mbs-per-sch")) {
+    int q;
+    if (!parse_int(val, 0, 1000000, &q)) BAD("data-quota-mbs-per-sch は 0〜1000000（Mbps。0＝MTL の既定）");
+    c->data_quota_mbs_per_sch = (uint32_t)q;
   } else if (!strcmp(key, "lcores")) {
     if (!copy_str(c->lcores, sizeof(c->lcores), val)) BAD("lcores が長すぎる");
   } else if (!strcmp(key, "duration")) {

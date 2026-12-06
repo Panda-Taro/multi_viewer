@@ -1,5 +1,5 @@
 # =============================================================================
-# receiver/Makefile ― MultiViewer 受信部（ステップ1a・1b）
+# receiver/Makefile ― MultiViewer 受信部（ステップ1a・1b・1c）
 #
 #   make test            SDP と共有メモリ（mv_ipc）の単体試験（MTL 不要）
 #   make sdp-check       mv-sdp-check（SDP の解釈と受理判定の道具。MTL 不要）
@@ -24,8 +24,8 @@ SDP_SRC := src/mv_sdp.c
 SDP_HDR := src/mv_sdp.h
 IPC_SRC := src/mv_ipc.c
 IPC_HDR := src/mv_ipc.h
-RX_SRC := src/main.c src/mv_rx.c src/mv_sdp.c src/mv_ipc.c src/mv_netvsc_guard.c
-RX_HDR := src/mv_rx.h src/mv_sdp.h src/mv_ipc.h src/mv_netvsc_guard.h
+RX_SRC := src/main.c src/mv_rx.c src/mv_sdp.c src/mv_ipc.c src/mv_netvsc_guard.c src/mv_sch_info.c
+RX_HDR := src/mv_rx.h src/mv_sdp.h src/mv_ipc.h src/mv_netvsc_guard.h src/mv_sch_info.h
 
 .PHONY: all test sdp-check consumer receiver clean
 
