@@ -586,11 +586,11 @@ sudo rm -rf /opt/multiviewer-verify/receiver-loopback /opt/multiviewer-verify/lo
 - ステップ1a と同じく、MTL の **kernel socket バックエンド**で `lo`（`kernel:lo`）を使い、`127.0.0.1` へユニキャストで送ります。**パケットは NIC に出ません**。VM では A 系だけを使います
 - 送信プログラム（`mtl-st2110-tx`）は最大 4 系統の映像を送れるようにしました（`--video-sdp 2:FILE` のように系統番号つき）。各ラインの先頭に通し番号・ライン番号・第1／第2の別に加えて **系統番号** を書きます。受け側はこれを読み、送信側の系統 N が共有メモリの系統 N に届いたことを画素で確かめます
 - 系統ごとの試験用 SDP（宛先ポートは重ならない）: 系統1＝`lb-video-bpm-refclk55.sdp`（20000）、系統2＝`lb-video-gpm-refclk127.sdp`（20200）、系統3＝`lb-video-ch3-bpm-refclk0.sdp`（20400）、系統4＝`lb-video-ch4-gpm-refclk1.sdp`（20600）。音声は `lb-audio-ptime1.sdp`
-- 各試験は、受信部を起動 → 受け側を起動 → 送信を 20 秒 → 受け側を送信終了の 2 秒前に止める → 送信終了 → 4 秒待って受信部を止める、の順です
+- 各試験は、受信部を起動 → 受け側を起動 → 送信を 20 秒 → 受け側を送信終了の 2 秒前に止める → 送信終了 → 4 秒待って受信部を止める、の順です。F では、受け側は系統2 を止めた（8 秒）後も 10 秒読み続け、止めた 2.5 秒後（10.5 秒）に状態 JSON を `status-after-stop.json` に写します。実際の時刻は各試験の `timeline.txt` に残ります
 
 | 試験 | 内容 | 主に見る確認 |
 |---|---|---|
-| P1・P2・P4 | 映像 1 → 2 → 4 系統＋音声。受信部・送信・受け側の CPU と、系統ごとのレート・欠け・損失を記録する | 性能、1、6 |
+| P1・P2・P4 | 映像 1 → 2 → 4 系統＋音声。受信部・送信・受け側の CPU（プロセスごとと、スレッドごと）、MTL がセッションを載せたスケジューラ、系統ごとのレート・欠け・損失・複写の時間を記録する | 性能、1、6 |
 | F | P で成立した最大の系統数（2 未満なら 2）で受信し、送信開始から 8 秒で系統2 の送信だけを止める（送信側のセッションを解放） | 2、3、4 |
 | B | 系統1・2 は正しい SDP、系統3 は対応範囲外（`ng-video-rgb.sdp`）、系統4 は存在しないファイルで起動。送信は系統1・2 と音声 | 5 |
 
@@ -623,6 +623,9 @@ sudo PREFLIGHT_ONLY=1 bash setup/mtl-loopback/run-receiver-1b-loopback.sh
 
 # 本番の実行（P1・P2・P4・F・B の 5 試験で 4〜6 分ほど）
 sudo bash setup/mtl-loopback/run-receiver-1b-loopback.sh
+
+# 確認2〜5 だけを行う場合（P を省く。P が無いと FAULT_N=auto は 4 系統になるため、2 を指定する）
+sudo SCENARIOS="F B" FAULT_N=2 bash setup/mtl-loopback/run-receiver-1b-loopback.sh
 ```
 
 次の環境変数で動作を変えられます（通常は指定不要です）。
@@ -646,27 +649,32 @@ sudo bash setup/mtl-loopback/run-receiver-1b-loopback.sh
 | 確認 | 判定に使う値 | PASS の条件 |
 |---|---|---|
 | 1 | `P<n>/channels.txt`（受信部の `summary.txt`・`receiver.log`・`stats.jsonl`・`status-running.json`、受け側の `consumer.txt`、送信の `tx.log`） | 系統 N について、設定した SDP・宛先ポート、ログの「映像 系統N: 受信を有効化（SDP 名、…）」、summary の `videoN.*`、stats.jsonl の `"channel":N`、状態 JSON の `video[N-1]`（`channel`＝N、`ipc.object`＝`/mv-verify-videoN`）、共有メモリのヘッダとスロットの系統番号、送信側が画素に書いた系統番号がすべて一致 |
-| 2 | `F/consumer.txt` の止めていない系統、`F/summary.txt` | 受け側で「保持不可」が 0 回、最後のタイルが `picture`、到着レート 59.94 ±2%。受信部でもフィールド数・レート・欠けが P と同じ基準 |
-| 3 | `F/consumer.txt` の `ch2.stale_events`・`ch2.stale_delay_ms_last`・`ch2.tile_final` | 1 回、最後の到着から 200〜250ms で判断（受け側は 59.94Hz で動くため、200ms を超えた最初の周期＝最大 約 217ms で判断するのが正常）、最後のタイルが `nosignal` |
+| 2 | `F/consumer.txt` の止めていない系統と音声、`F/summary.txt` | 受け側で「保持不可」が 0 回、最後のタイルが `picture`、到着レート 59.94 ±2%。受信部でもフィールド数・レート・欠けが P と同じ基準。音声も受信部・受け側とも P と同じ基準 |
+| 3 | `F/consumer.txt` の `ch2.stale_events`・`ch2.stale_delay_ms_last`・`ch2.tile_final` | 1 回、最後の到着から 200〜221.7ms で判断（`AC-CMP-08` の出力 1 周期 16.7ms の幅に、受け側の周期の揺れ 5ms を加えた。受け側は 59.94Hz で動くため、200ms を超えた最初の周期で判断するのが正常）、最後のタイルが `nosignal` |
 | 4 | `F/consumer.txt` の `ch2.sig_nosignal_delay_ms_last`、`F/summary.txt` の `video2.no_signal_delay_ms`、`F/status-after-stop.json` | 受信部の状態表示が最後の到着から 900〜1600ms で「信号なし」、3 より後。止めた 2.5 秒後の状態 JSON で系統2 が `no_signal`、他が `receiving` |
-| 5 | `B/summary.txt`、`B/consumer.txt`、`B/status-running.json`、`B/receiver.log` | 受信部が起動し、系統1・2 と音声が受信。系統3・4 は `config_state=rejected` と理由、受け側のタイルも `rejected`。受信部の終了コードは 2（拒否した SDP がある） |
+| 5 | `B/summary.txt`、`B/consumer.txt`、`B/status-running.json`、`B/receiver.log` | 受信部が起動し、系統1・2 と音声が受信。系統3・4 は `config_state=rejected` と理由、受け側のタイルも `rejected`。受信部が自分で書いた `receiver.result` が 2（拒否した SDP がある）で、ログの「結果:」の行と食い違わないこと。終了コードは参考（下記） |
 | 6 | P の最大の段の `consumer.txt` の `chN.parity_errors`・`chN.rtp_backwards`・`chN.rtp_grid_errors` | すべて 0 |
-| 性能 | 各段の `judge.txt`、`cpu.txt`、`summary.txt` | 系統ごとに受信レート 59.94 ±2%、欠けたフィールドが 1% 以下、並びの乱れなし、受け側でも同様。成立した最大の系統数を記録する |
+| 性能 | 各段の `judge.txt`、`cpu.txt`、`cpu-threads.txt`、`mtl-sch-receiver.txt`、`summary.txt` | 系統ごとに受信レート 59.94 ±2%、欠けたフィールドが 1% 以下、並びの乱れなし、受け側でも同様。成立した最大の系統数を記録する |
+
+確認3・4 は、**観測できる時間がなかった場合は FAIL ではなく「観測できず」** と、理由とともに表示します（例: 受け側の終了時点で、止めた系統の最後の到着から 200ms 経っていない／`status-after-stop.json` の内容が停止の 1.5 秒後より前に書かれたもの）。判定に使う「受け側の終了時点での最後の到着からの経過」は、受け側の `ch2.last_arrival_age_at_end_ms` です。
+
+**受信部の終了コードについて。** 受信部は `timeout` を通して起動し、SIGTERM で止めます。`timeout` の実装によっては、外から止めたときに受信部の終了コードではなく 124（時間切れ）を返すため（1b の初回の検証で発生）、`--preserve-status` が使える場合は付けたうえで、判定は受信部が自分で書いた値で行います。`env.txt` に `timeout` の版と `--preserve-status` を使ったかが、各試験の `timeline.txt` に終了コードと停止にかかった秒数が残ります。
 
 **性能の頭打ちの読み方。** 段が FAIL のとき、`judge.txt` の次の値を見ます。
 
 | 値 | 意味 |
 |---|---|
 | 全体の使用率（`cpu.system_busy_pct`）が 90% 前後 | CPU の飽和。受信部・送信の CPU（1 CPU＝100%）のどちらが多いかも見る |
+| スレッドごとの CPU（`cpu-threads.txt`）と、MTL のスケジューラへの割り当て（`mtl-sch-receiver.txt`。MTL のログの `succ on sch N`） | 1 本のスレッドが 100% に張り付き、全系統がその 1 つのスケジューラに載っていれば、そのスケジューラ（lcore に固定された 1 本のスレッド）が頭打ちの箇所。**MTL のスケジューラは既定でビジーポーリングするため、負荷が低くても 100% 近くに見えます。** 頭打ちかどうかはレートの不足とあわせて判断します |
 | 受信部の「パケット損失」（`videoN.mtl.a.lost`）が増える | kernel socket の受信が間に合わずパケットを落としている（受信側の CPU 不足） |
 | 送信の `tx.videoN.frames_sent` が 送信秒数 × 59.94 に届かない | 送信側が間に合っていない（受信部の問題ではない） |
 | 受信部の「MTL の取り出し失敗」（`videoN.mtl.slot_get_frame_fail`）が増える | 受信スレッドがフィールドを取り出すのが遅れている |
 | 受け側の「取り出しが間に合わず読めず」（`chN.seq_gaps`）、周期の遅れ（`consumer.tick_late_max_ms`） | 受け側の CPU 不足（受信部の問題ではない） |
-| 複写の時間（`videoN.ipc.copy_ms_avg／max`） | 共有メモリへの 1 回の複写の重さ（1 フィールド 2.6MB） |
+| 複写の時間（`videoN.ipc.copy_ms_avg／max`） | 共有メモリへの 1 回の複写の重さ（1 フィールド 2.6MB）。最大だけが大きいときは、複写の途中でスレッドが CPU を奪われた時間を含む（壁時計で測っているため）。1 枚ごとの値は記録していないため、`stall-analysis.txt`（到着の途切れの時刻と、5 秒ごとの複写の最大値・MTL の取り出し失敗の推移）と、`cpu.txt` のページフォルト・直接回収・compaction の停止・steal で、いつ・何で止まったかを見る。全系統で同じ時刻に途切れていればプロセス全体（または VM）が止まった、1 系統だけならそのスレッドが CPU を待った |
 
 `receiver.log` には受信部の出力（系統の一覧、出来事、5 秒ごとの系統別の統計）、`consumer-events.txt` には受け側が見たタイルの判断と状態表示の変化が時刻つきで残ります。経路差・採用割合は、VM では 1 系統の受信のため「取得不可」が正常です。
 
-終了コードは、0＝確認1〜6 と単体試験がすべて PASS、1＝FAIL あり、3＝準備の失敗または安全確認で中止 です。性能で 4 系統が成立しないことは FAIL に数えません。
+終了コードは、0＝確認1〜6 と単体試験がすべて PASS、1＝FAIL または「観測できず」あり、3＝準備の失敗または安全確認で中止 です。性能で 4 系統が成立しないことは FAIL に数えません。
 
 #### 報告する
 
@@ -677,7 +685,7 @@ sudo bash setup/mtl-loopback/run-receiver-1b-loopback.sh
 | `report.txt` | 判定のまとめと性能の記録（画面に表示されたもの） |
 | `test_sdp.txt`、`test_ipc.txt` | 単体試験の結果 |
 | `check-sdp-4ch.txt` | 4 系統＋音声の SDP の解釈と系統の一覧 |
-| `P1/`、`P2/`、`P4/`、`F/`、`B/` | 各試験の `receiver.log`・`tx.log`・`consumer.log`・`consumer-events.txt`・`summary.txt`・`consumer.txt`・`status.json`（最後）・`status-running.json`・`stats.jsonl`・`fields.csv`・`consumer-fields.csv`・`cpu.txt`・`judge.txt`・`command-*.txt`（F は `status-after-stop.json`、P の最大の段は `channels.txt`） |
+| `P1/`、`P2/`、`P4/`、`F/`、`B/` | 各試験の `receiver.log`・`tx.log`・`consumer.log`・`consumer-events.txt`・`summary.txt`・`consumer.txt`・`status.json`（最後）・`status-running.json`・`stats.jsonl`・`fields.csv`・`consumer-fields.csv`・`cpu.txt`・`cpu-threads.txt`・`mtl-sch-receiver.txt`・`mtl-sch-tx.txt`・`stall-analysis.txt`・`timeline.txt`・`judge.txt`・`command-*.txt`（F は `status-after-stop.json`、P の最大の段は `channels.txt`）。状態 JSON の写しは、受信部が書いた時刻（mtime）を保ったまま写します |
 | `preflight-*.txt`、`env.txt`、`build.log` | 安全確認の結果、実行環境、ビルドのログ |
 
 ```bash

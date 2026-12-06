@@ -669,6 +669,9 @@ static void write_summary(struct vchan* v, struct achan* a, uint64_t ticks, uint
       fprintf(x, "%s.sig_nosignal_events=%" PRIu64 "\n", k, c->sig_nosig_events);
       if (c->sig_nosig_events) fprintf(x, "%s.sig_nosignal_delay_ms_last=%.1f\n", k, c->sig_nosig_ms_last);
       fprintf(x, "%s.sig_final=%s\n", k, mv_ipc_sig_key(c->last_sig));
+      /* 終了時点での「最後の到着からの経過」。保持不可・信号なしを観測できる時間があったかの判断に使う */
+      if (c->fields)
+        fprintf(x, "%s.last_arrival_age_at_end_ms=%.1f\n", k, age_ms(t_end, c->last_arrival));
       fprintf(x, "%s.pickup_ms_avg=%.3f\n%s.pickup_ms_max=%.3f\n", k,
               c->pickup_n ? c->pickup_sum_ms / (double)c->pickup_n : 0.0, k, c->pickup_max_ms);
     }

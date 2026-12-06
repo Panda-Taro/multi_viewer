@@ -19,8 +19,9 @@
 #   4) 安全確認（--preflight）: Hyper-V の vdev_netvsc が SSH の NIC に触れないことを確かめる（付録F-4）
 #   5) hugepages（2MiB）の一時確保（永続設定には書かない。終了時に元の値へ戻す）
 #   6) 試験
-#        P  段階的な性能確認: 映像 1 → 2 → 4 系統（＋音声 1 系統）。受信部・受け側・送信の CPU と、
-#           系統ごとのレート・欠け・損失を記録し、何系統まで成立するかと、何で頭打ちになるかを残す
+#        P  段階的な性能確認: 映像 1 → 2 → 4 系統（＋音声 1 系統）。受信部・受け側・送信の CPU（プロセス
+#           ごとと、スレッドごと）、MTL がセッションを載せたスケジューラ（lcore）、系統ごとのレート・欠け・
+#           損失・複写の時間を記録し、何系統まで成立するかと、何で頭打ちになるかを残す
 #        F  1 系統の送信だけを止める（既定: 系統2 を 8 秒で）。他の系統が受信を続けること（確認2）、
 #           受け側が約 200ms で「保持不可」と判断すること（確認3、FR-CMP-12）、受信部の状態表示が
 #           約 1 秒で「信号なし」になること（確認4、FR-GUI-11）を、同じ操作で見る
@@ -46,14 +47,17 @@
 #   SETTLE_S       送信を止めてから受信部を止めるまでの秒数（既定 4）
 #   STAGES         P で試す映像の系統数（既定 "1 2 4"）
 #   SCENARIOS      実行する試験（既定 "P F B"）
-#   FAULT_N        F で使う映像の系統数（既定 auto: P で成立した最大の系統数。2 未満なら 2）
+#   FAULT_N        F で使う映像の系統数（既定 auto: P で成立した最大の系統数。2 未満なら 2。
+#                  P を行わないときは 4。VM で P を省くときは FAULT_N=2 を指定する）
 #   STOP_CH        F で止める系統（既定 2）
 #   STOP_AT        F で止める時刻（送信開始からの秒。既定 8）
 #   AUDIO_SDP_NAME 音声の SDP（既定 lb-audio-ptime1.sdp）
 #   PREFLIGHT_ONLY 1 にすると、ビルド・単体試験・安全確認までで終了する（hugepages も MTL も触らない）
 #
-# 終了コード: 0=判定がすべて PASS / 1=FAIL あり / 3=準備失敗・安全確認で中止
+# 終了コード: 0=判定がすべて PASS / 1=FAIL、または「観測できず」あり / 3=準備失敗・安全確認で中止
 #   性能（P）で 4 系統が成立しないことは FAIL に数えない（VM の性能の記録として残す）
+#   「観測できず」: 観測できる時間がなかった（例: 受け側が送信の停止より前に終わっていた）。FAIL とは
+#   区別して理由とともに示す。各試験の実際の時刻は timeline.txt に残る
 # =============================================================================
 set -u
 set -o pipefail
@@ -120,16 +124,29 @@ shm_clean() {
     for n in "${SHM_NAMES[@]}"; do rm -f "/dev/shm/${n}"; done
 }
 
-stop_pid() { # $1=PID（timeout のもの）$2=待つ秒数
-    local p="$1" i
+# SIGTERM で止め、終了コードを返す。STOP_ELAPSED に止まるまでの秒数を入れる。
+# $1=PID（timeout のもの）$2=待つ秒数。待っても止まらなければ、timeout と実際のプログラムの両方を
+# SIGKILL で止める（timeout だけを止めると子が残るため）
+STOP_ELAPSED=""
+stop_pid() {
+    local p="$1" i c ts
+    STOP_ELAPSED=""
     [ -n "$p" ] || return 0
+    ts=$(now_s)
+    c=$(child_of "$p")
     kill -TERM "$p" 2>/dev/null
-    for i in $(seq 1 "$2"); do
+    for i in $(seq 1 $(( $2 * 5 ))); do
         kill -0 "$p" 2>/dev/null || break
-        sleep 1
+        sleep 0.2
     done
-    kill -0 "$p" 2>/dev/null && kill -KILL "$p" 2>/dev/null
+    if kill -0 "$p" 2>/dev/null; then
+        [ -n "$c" ] && kill -KILL "$c" 2>/dev/null
+        kill -KILL "$p" 2>/dev/null
+    fi
     wait "$p" 2>/dev/null
+    local rc=$?
+    STOP_ELAPSED=$(awk -v a="$ts" -v b="$(now_s)" 'BEGIN { printf "%.1f", b - a }')
+    return "$rc"
 }
 
 # 残ったプロセスを止め、共有メモリを消し、hugepages を元の値へ戻す（EXIT で必ず呼ばれる）
@@ -157,12 +174,77 @@ kv() { awk -v k="$1" 'index($0, k "=") == 1 { print substr($0, length(k) + 2); e
 # 数値の比較（awk）。例: num_ok "$x" ">= 10"
 num_ok() { [ -n "$1" ] && awk -v x="$1" "BEGIN { exit !(x $2) }"; }
 now_s() { date +%s.%N; }
-# 時刻 $1（now_s の値）まで待つ
-sleep_until() { local d; d=$(awk -v t="$1" -v n="$(now_s)" 'BEGIN { d = t - n; print (d > 0 ? d : 0) }'); sleep "$d"; }
+# 時刻の計算は必ず printf で桁を指定して出す。awk の print は数値を OFMT（%.6g）で出すため、
+# 1796541343.5 が 1.79654e+09 になり、時刻の比較が壊れる（1b の初回の検証で、待ちがすべて 0 秒に
+# なった原因）
+t_plus() { awk -v t="$1" -v a="$2" 'BEGIN { printf "%.6f\n", t + a }'; }
+t_diff() { awk -v a="$1" -v b="$2" 'BEGIN { printf "%.3f\n", b - a }'; } # b − a（秒）
+# 時刻 $1（now_s の値）まで待つ。すでに 0.5 秒以上過ぎていれば SLEEP_LATE に記録する
+SLEEP_LATE=""
+sleep_until() {
+    local d
+    d=$(awk -v t="$1" -v n="$(now_s)" 'BEGIN { printf "%.6f\n", t - n }')
+    if awk -v d="$d" 'BEGIN { exit !(d > 0) }'; then
+        sleep "$d"
+    elif awk -v d="$d" 'BEGIN { exit !(d < -0.5) }'; then
+        SLEEP_LATE="${SLEEP_LATE:+${SLEEP_LATE} }${d}"
+    fi
+}
+# ファイルの更新時刻（now_s と同じ形式）。無ければ空
+file_mtime() { [ -e "$1" ] && date -r "$1" +%s.%N 2>/dev/null; }
 # プロセスの CPU 時間（全スレッドの user+system、clock tick）
-proc_ticks() { [ -n "$1" ] && awk '{ print $14 + $15 }' "/proc/$1/stat" 2>/dev/null || echo ""; }
+proc_ticks() { [ -n "$1" ] && awk '{ printf "%.0f\n", $14 + $15 }' "/proc/$1/stat" 2>/dev/null || echo ""; }
 # 全体の CPU（合計、idle+iowait、steal。clock tick）
-sys_ticks() { awk '/^cpu / { t = 0; for (i = 2; i <= 9; i++) t += $i; print t, $5 + $6, $9; exit }' /proc/stat; }
+sys_ticks() { awk '/^cpu / { t = 0; for (i = 2; i <= 9; i++) t += $i; printf "%.0f %.0f %.0f\n", t, $5 + $6, $9; exit }' /proc/stat; }
+# スレッドごとの CPU 時間。1 行に「tid 名前 ticks 最後に動いた CPU 動いてよい CPU」
+# （/proc/PID/task/TID/stat の 3 番目以降を、名前の括弧の後ろから数える。動いてよい CPU は
+#   status の Cpus_allowed_list。MTL のスケジューラは 1 つの CPU に固定される）
+thread_ticks() {
+    local t
+    [ -n "$1" ] || return 0
+    for t in /proc/"$1"/task/*; do
+        [ -r "$t/stat" ] || continue
+        awk -v tid="${t##*/}" -v comm="$(tr ' ' '_' <"$t/comm" 2>/dev/null)" \
+            -v allowed="$(awk '$1 == "Cpus_allowed_list:" { print $2 }' "$t/status" 2>/dev/null)" \
+            '{ s = $0; sub(/^.*\) /, "", s); split(s, f, " "); printf "%s %s %.0f %s %s\n", tid, comm, f[12] + f[13], f[37], (allowed == "" ? "?" : allowed) }' \
+            "$t/stat" 2>/dev/null
+    done
+}
+# 2 回の thread_ticks の差から、スレッドごとの CPU 使用率（1 CPU＝100%）を多い順に出す
+# $1=前 $2=後 $3=秒
+thread_pct() {
+    awk -v hz="$CLK_TCK" -v sec="$3" 'NR == FNR { a[$1] = $3; next }
+        { d = $3 - (($1 in a) ? a[$1] : 0); printf "%7.1f%%  tid %-8s %-24s 最後に動いた CPU %-3s 動いてよい CPU %s\n", d / hz / sec * 100, $1, $2, $4, $5 }' \
+        "$1" "$2" | sort -t% -k1,1nr
+}
+# プロセスのページフォルト（minflt majflt）
+proc_faults() { [ -n "$1" ] && awk '{ printf "%.0f %.0f\n", $10, $12 }' "/proc/$1/stat" 2>/dev/null || echo ""; }
+# メモリの逼迫の目安（/proc/vmstat の pgmajfault、allocstall_*（直接回収）の合計、compact_stall）
+vm_snap() {
+    awk '$1 == "pgmajfault" { m += $2 } $1 ~ /^allocstall/ { a += $2 } $1 == "compact_stall" { c += $2 }
+        END { printf "%.0f %.0f %.0f\n", m, a, c }' /proc/vmstat 2>/dev/null
+}
+# 受信の途切れの分析（fields.csv と stats.jsonl）。複写の最大値や MTL の取り出し失敗が、いつ・どの系統で
+# 起きたかを残す。全系統で同じ時刻に到着が途切れていれば、プロセス全体（または VM）が止まったことを示す
+stall_analysis() { # $1=試験のディレクトリ
+    local d="$1"
+    echo "到着間隔（fields.csv。到着＝受信部の映像スレッドが MTL からフィールドを受け取った時刻）"
+    awk -F, 'NR == 1 { next } { ch = $1; t = $NF + 0; if (t0 == "") t0 = t
+        if (ch in last) { g = t - last[ch]
+            if (g > mx[ch]) { mx[ch] = g; at[ch] = last[ch] - t0 }
+            if (g > 50) { n50[ch]++; if (nl < 60) { nl++; list = list sprintf("  %9.3f 秒から %7.1f ms  系統%s\n", (last[ch] - t0) / 1000, g, ch) } } }
+        last[ch] = t }
+        END { for (c in mx) printf "  系統%s: 最大の間隔 %.1f ms（最初の到着から %.3f 秒の時点から）、50ms を超えた間隔 %d 回\n", c, mx[c], at[c] / 1000, n50[c]
+              printf "50ms を超えた間隔（時刻順、最初の 60 件）:\n%s", list }' "${d}/fields.csv" 2>/dev/null
+    echo ""
+    echo "5 秒ごとの累積値（stats.jsonl。複写の最大値が跳ねた区間と、MTL の取り出し失敗が増えた区間を見る）"
+    awk 'index($0, "\"type\":\"video\"") { t = ch = cm = sf = "?"
+        if (match($0, /"t":[0-9.]+/)) t = substr($0, RSTART + 4, RLENGTH - 4)
+        if (match($0, /"channel":[0-9]+/)) ch = substr($0, RSTART + 10, RLENGTH - 10)
+        if (match($0, /"copy_ms_max":[0-9.]+/)) cm = substr($0, RSTART + 14, RLENGTH - 14)
+        if (match($0, /"slot_get_frame_fail":[0-9]+/)) sf = substr($0, RSTART + 22, RLENGTH - 22)
+        printf "  %8s 秒  系統%s  複写の最大 %s ms  MTL の取り出し失敗 %s\n", t, ch, cm, sf }' "${d}/stats.jsonl" 2>/dev/null
+}
 # timeout の子（実際のプログラム）の PID
 child_of() { [ -n "$1" ] && pgrep -P "$1" 2>/dev/null | head -n 1; }
 
@@ -183,6 +265,12 @@ for k in 1 2 3 4; do [ -f "${SAMPLES}/${VSDP[$k]}" ] || die "試験用 SDP が�
 for c in gcc make pkg-config timeout nice pgrep getconf; do
     command -v "$c" >/dev/null 2>&1 || die "${c} が見つかりません。"
 done
+# timeout の終了コード: 外から SIGTERM で止めると、timeout が受信部の終了コードの代わりに 124（時間切れ）を
+# 返すことがある（1b の初回の検証、確認5）。--preserve-status が使えれば付けて、受信部自身の終了コードを残す。
+# 判定は終了コードに頼らず、受信部が自分で書いた summary の receiver.result と、ログの「結果:」の行で行う
+TIMEOUT_VER=$(timeout --version 2>/dev/null | head -n 1)
+TO_KEEP=()
+timeout --preserve-status 5 true >/dev/null 2>&1 && TO_KEEP=(--preserve-status)
 [ -f "$HP_NR" ] || die "${HP_NR} がありません（2MiB の hugepages を使えないカーネル構成）。"
 [ -d /dev/shm ] || die "/dev/shm がありません（共有メモリを置けない）。"
 num_ok "$RUN_S" ">= ${STOP_AT} + 6" || die "RUN_S（${RUN_S}）は STOP_AT（${STOP_AT}）+ 6 以上にしてください。"
@@ -223,6 +311,7 @@ command -v python3 >/dev/null 2>&1 && HAVE_PY=1
     say "/dev/shm            : 空き $(( ${SHM_FREE_KB:-0} / 1024 )) MiB（受信部は約 84 MiB を使う）"
     say "hugepages（2MiB）   : nr=$(cat "$HP_NR") free=$(cat "${HP_DIR}/free_hugepages")（実行前）"
     say "python3             : $( [ "$HAVE_PY" -eq 1 ] && python3 --version 2>&1 || echo なし（状態 JSON の確認は grep で行う） )"
+    say "timeout             : ${TIMEOUT_VER:-?}（--preserve-status: $( [ ${#TO_KEEP[@]} -gt 0 ] && echo 使う || echo 使えない )）"
     if command -v git >/dev/null 2>&1 && git -C "$REPO_DIR" rev-parse --short HEAD >/dev/null 2>&1; then
         say "リポジトリ          : $(git -C "$REPO_DIR" rev-parse --short HEAD)"
     fi
@@ -350,13 +439,20 @@ fi
 # 1 回の試験。RX_V[k]／TX_V[k] に系統 k の SDP（空なら使わない）を入れてから呼ぶ。
 #   $1=名前 $2=--stop-video の値（空なら止めない）$3=受け側が読む系統（例 "1,2,3,4"）
 # 受信部を起動 → 受け側を起動 → 送信を RUN_S 秒 → 受け側を送信終了の 2 秒前に止める →
-# 送信終了 → SETTLE_S 秒待って受信部を止める。CPU は送信開始の 3 秒後から受け側を止めるまでを測る。
+# 送信終了 → SETTLE_S 秒待って受信部を止める。
+#   受け側を送信終了の 2 秒前に止めるのは、送信の終了で全系統が止まることを「保持不可」と数えないため。
+#   F（STOP_AT 秒で 1 系統を止める）では、受け側は止めた後も RUN_S − 2 − STOP_AT 秒（既定 10 秒）読み続ける
+#   （RUN_S ≥ STOP_AT + 6 は起動時に確かめている）。
+# 実際の時刻（送信開始を 0 とした秒）を timeline.txt に残し、判定では「観測できる時間があったか」を確かめる。
+# CPU は送信開始の 3 秒後から受け側を止めるまでを測る（プロセスごと＝cpu.txt、スレッドごと＝cpu-threads.txt）。
 declare -A RX_V TX_V
 run_case() {
     local name="$1" stop="$2" con_ch="$3" d="${OUT}/$1" rargs=() targs=() k i
     mkdir -p "$d"
-    CASE_RX_STARTED=0; CASE_TX_RC=""; CASE_RX_RC=""
-    CPU_RX=""; CPU_TX=""; CPU_CON=""; CPU_SYS=""; CPU_STEAL=""
+    CASE_RX_STARTED=0; CASE_TX_RC=""; CASE_RX_RC=""; CASE_RX_STOP_S=""
+    CASE_REL_CAP=""; CASE_CAP_WRITTEN=""; CASE_REL_CON_END=""
+    CPU_RX=""; CPU_TX=""; CPU_CON=""; CPU_SYS=""; CPU_STEAL=""; CPU_WIN=""
+    SLEEP_LATE=""
     rargs=(--port-a kernel:lo --ipc-prefix "$IPC_PREFIX" --ipc-unlink --ipc-mode 0600
            --status-json "${d}/status.json" --status-interval-ms 500
            --stats-interval 5 --stats-json "${d}/stats.jsonl" --summary "${d}/summary.txt"
@@ -371,9 +467,11 @@ run_case() {
     printf '%q ' "$TX_BIN" "${targs[@]}" >"${d}/command-tx.txt"
     shm_clean
 
+    # 受信部は MTL の後片付けに時間がかかることがあるため、timeout の強制終了までの猶予を 25 秒にする
+    # （stop_pid の待ち 30 秒より短く。止まるまでの秒数は記録する）
     (
         cd "$d" || exit 3
-        exec timeout -k 10 $(( RUN_S + 300 )) nice -n 10 "$RX_BIN" "${rargs[@]}"
+        exec timeout ${TO_KEEP[@]+"${TO_KEEP[@]}"} -k 25 $(( RUN_S + 300 )) nice -n 10 "$RX_BIN" "${rargs[@]}"
     ) >"${d}/receiver.log" 2>&1 &
     RX_PID=$!
     for i in $(seq 1 90); do
@@ -384,7 +482,7 @@ run_case() {
     if ! grep -q '受信を開始' "${d}/receiver.log" 2>/dev/null; then
         say "  受信部が起動しませんでした。受信部のログ（末尾 30 行）:"
         tail -n 30 "${d}/receiver.log" | sed 's/^/    /'
-        stop_pid "$RX_PID" 30; CASE_RX_RC=$?; RX_PID=""
+        stop_pid "$RX_PID" 30; CASE_RX_RC=$?; CASE_RX_STOP_S=$STOP_ELAPSED; RX_PID=""
         return
     fi
     CASE_RX_STARTED=1
@@ -409,7 +507,7 @@ run_case() {
         kill -0 "$TX_PID" 2>/dev/null || break
         sleep 0.2
     done
-    local t0
+    local t0 tw
     t0=$(now_s)
     if ! grep -q '送信を開始しました' "${d}/tx.log" 2>/dev/null; then
         say "  送信プログラムが送信を始めませんでした。送信のログ（末尾 20 行）:"
@@ -417,33 +515,60 @@ run_case() {
     else
         say "  送信を開始しました（${RUN_S} 秒$( [ -n "$stop" ] && echo "、系統 ${stop%@*} は ${stop#*@} 秒で停止" )）。"
         # CPU の計測（送信開始の 3 秒後から）
-        sleep_until "$(awk -v t="$t0" 'BEGIN { print t + 3 }')"
+        sleep_until "$(t_plus "$t0" 3)"
         local prx ptx pcon s1 s2 r1 x1 c1 r2 x2 c2 ta tb
         prx=$(child_of "$RX_PID"); ptx=$(child_of "$TX_PID"); pcon=$(child_of "$CON_PID")
+        thread_ticks "$prx" >"${d}/.thr-rx-1"; thread_ticks "$ptx" >"${d}/.thr-tx-1"
+        local pf1 pf2 vm1 vm2
+        pf1=$(proc_faults "$prx"); vm1=$(vm_snap)
         r1=$(proc_ticks "$prx"); x1=$(proc_ticks "$ptx"); c1=$(proc_ticks "$pcon"); s1=$(sys_ticks); ta=$(now_s)
         if [ -n "$stop" ]; then
-            sleep_until "$(awk -v t="$t0" -v a="${stop#*@}" 'BEGIN { print t + a + 2.5 }')"
-            cp "${d}/status.json" "${d}/status-after-stop.json" 2>/dev/null
+            # 止めた 2.5 秒後の状態 JSON。cp -p で、受信部が書いた時刻（mtime）を残す
+            sleep_until "$(t_plus "$t0" "$(awk -v a="${stop#*@}" 'BEGIN { printf "%.3f", a + 2.5 }')")"
+            cp -p "${d}/status.json" "${d}/status-after-stop.json" 2>/dev/null
+            CASE_REL_CAP=$(t_diff "$t0" "$(now_s)")
+            tw=$(file_mtime "${d}/status-after-stop.json")
+            [ -n "$tw" ] && CASE_CAP_WRITTEN=$(t_diff "$t0" "$tw")
         fi
-        sleep_until "$(awk -v t="$t0" -v r="$RUN_S" 'BEGIN { print t + r - 2 }')"
+        sleep_until "$(t_plus "$t0" $(( RUN_S - 2 )))"
         r2=$(proc_ticks "$prx"); x2=$(proc_ticks "$ptx"); c2=$(proc_ticks "$pcon"); s2=$(sys_ticks); tb=$(now_s)
-        cp "${d}/status.json" "${d}/status-running.json" 2>/dev/null
-        pct() { [ -n "$1" ] && [ -n "$2" ] && awk -v a="$1" -v b="$2" -v hz="$CLK_TCK" -v t0="$ta" -v t1="$tb" \
-                'BEGIN { printf "%.0f", (b - a) / hz / (t1 - t0) * 100 }'; }
+        thread_ticks "$prx" >"${d}/.thr-rx-2"; thread_ticks "$ptx" >"${d}/.thr-tx-2"
+        pf2=$(proc_faults "$prx"); vm2=$(vm_snap)
+        cp -p "${d}/status.json" "${d}/status-running.json" 2>/dev/null
+        CPU_WIN=$(t_diff "$ta" "$tb")
+        pct() { [ -n "$1" ] && [ -n "$2" ] && awk -v a="$1" -v b="$2" -v hz="$CLK_TCK" -v w="$CPU_WIN" \
+                'BEGIN { if (w <= 0) { print "?"; exit } printf "%.0f", (b - a) / hz / w * 100 }'; }
         CPU_RX=$(pct "$r1" "$r2"); CPU_TX=$(pct "$x1" "$x2"); CPU_CON=$(pct "$c1" "$c2")
         read -r CPU_SYS CPU_STEAL < <(awk -v a="$s1" -v b="$s2" 'BEGIN { split(a, p, " "); split(b, q, " ");
             t = q[1] - p[1]; if (t <= 0) { print "? ?"; exit } printf "%.0f %.1f\n", (t - (q[2] - p[2])) / t * 100, (q[3] - p[3]) / t * 100 }')
         {
-            echo "window_s=$(awk -v a="$ta" -v b="$tb" 'BEGIN { printf "%.1f", b - a }')"
+            echo "window_s=${CPU_WIN}"
             echo "cpu.receiver_pct=${CPU_RX}"
             echo "cpu.tx_pct=${CPU_TX}"
             echo "cpu.consumer_pct=${CPU_CON}"
             echo "cpu.system_busy_pct=${CPU_SYS}"
             echo "cpu.steal_pct=${CPU_STEAL}"
             echo "cpu.count=${NCPU}"
+            # 計測時間中の差分。複写の最大値が大きいとき、ページフォルトやメモリの回収で止まったかを見る
+            awk -v a="$pf1" -v b="$pf2" 'BEGIN { split(a, p, " "); split(b, q, " ")
+                printf "receiver.minflt_delta=%s\nreceiver.majflt_delta=%s\n", (a == "" || b == "") ? "?" : q[1] - p[1], (a == "" || b == "") ? "?" : q[2] - p[2] }'
+            awk -v a="$vm1" -v b="$vm2" 'BEGIN { split(a, p, " "); split(b, q, " ")
+                printf "vm.pgmajfault_delta=%s\nvm.allocstall_delta=%s\nvm.compact_stall_delta=%s\n", q[1] - p[1], q[2] - p[2], q[3] - p[3] }'
         } >"${d}/cpu.txt"
+        # スレッドごと。MTL のスケジューラ（lcore に固定されたスレッド）は既定でビジーポーリングするため、
+        # 負荷が低くても 100% 近くに見える。頭打ちの判断は、レートの不足とあわせて読むこと
+        {
+            echo "受信部（PID ${prx:-?}）のスレッドごとの CPU（1 CPU＝100%、${CPU_WIN} 秒間）:"
+            thread_pct "${d}/.thr-rx-1" "${d}/.thr-rx-2" "$CPU_WIN"
+            echo ""
+            echo "送信（PID ${ptx:-?}）のスレッドごとの CPU:"
+            thread_pct "${d}/.thr-tx-1" "${d}/.thr-tx-2" "$CPU_WIN"
+        } >"${d}/cpu-threads.txt"
+        rm -f "${d}"/.thr-rx-1 "${d}"/.thr-rx-2 "${d}"/.thr-tx-1 "${d}"/.thr-tx-2
+        num_ok "$CPU_WIN" ">= 5" || say "  注意: CPU の計測時間が ${CPU_WIN} 秒しかありません（値は参考にならない）。"
     fi
     stop_pid "$CON_PID" 5; CON_PID=""
+    CASE_REL_CON_END=$(t_diff "$t0" "$(now_s)")
     wait "$TX_PID" 2>/dev/null
     CASE_TX_RC=$?
     TX_PID=""
@@ -451,9 +576,31 @@ run_case() {
     sleep "$SETTLE_S"
     stop_pid "$RX_PID" 30
     CASE_RX_RC=$?
+    CASE_RX_STOP_S=$STOP_ELAPSED
     RX_PID=""
-    say "  受信部の終了コード: ${CASE_RX_RC}  CPU（1 CPU＝100%、${NCPU} CPU）: 受信部 ${CPU_RX:-?}% 送信 ${CPU_TX:-?}% 受け側 ${CPU_CON:-?}% 全体の使用率 ${CPU_SYS:-?}% steal ${CPU_STEAL:-?}%"
+    {
+        echo "t0_epoch=${t0}（送信プログラムの「送信を開始しました」を確認した時刻。以下は t0 からの秒）"
+        [ -n "$stop" ] && echo "stop_video_at=${stop#*@}（系統 ${stop%@*}。送信側の時計で、送信開始から）"
+        [ -n "$stop" ] && echo "status_after_stop_copied_at=${CASE_REL_CAP:-?}"
+        [ -n "$stop" ] && echo "status_after_stop_written_at=${CASE_CAP_WRITTEN:-?}（受信部がその内容を書いた時刻）"
+        echo "cpu_window_s=${CPU_WIN:-?}"
+        echo "consumer_stopped_at=${CASE_REL_CON_END}"
+        echo "receiver_stop_s=${CASE_RX_STOP_S}（SIGTERM から終了まで）"
+        echo "receiver_exit_code=${CASE_RX_RC}（timeout ${TO_KEEP[*]:-（--preserve-status なし）}）"
+        echo "late_sleeps=${SLEEP_LATE:-なし}"
+    } >"${d}/timeline.txt"
+    stall_analysis "$d" >"${d}/stall-analysis.txt"
+    # MTL がセッションをどのスケジューラ（lcore）に載せたか（MTL のログ。info 以上で出る）
+    grep -E 'succ on sch|SCH\(' "${d}/receiver.log" >"${d}/mtl-sch-receiver.txt" 2>/dev/null
+    grep -E 'succ on sch|SCH\(' "${d}/tx.log" >"${d}/mtl-sch-tx.txt" 2>/dev/null
+    say "  受信部の終了コード: ${CASE_RX_RC}（停止に ${CASE_RX_STOP_S} 秒）  CPU（1 CPU＝100%、${NCPU} CPU、${CPU_WIN:-?} 秒間）: 受信部 ${CPU_RX:-?}% 送信 ${CPU_TX:-?}% 受け側 ${CPU_CON:-?}% 全体の使用率 ${CPU_SYS:-?}% steal ${CPU_STEAL:-?}%"
+    [ -n "$SLEEP_LATE" ] && say "  注意: 予定の時刻を過ぎてから処理した箇所があります（遅れ ${SLEEP_LATE} 秒。${d}/timeline.txt）"
     say "  hugepages（2MiB）: free=$(cat "${HP_DIR}/free_hugepages")（試験後）、残った共有メモリ $(ls /dev/shm 2>/dev/null | grep -c "^${IPC_PREFIX}-") 個"
+}
+
+# MTL のスケジューラへのセッションの割り当て（"succ on sch N" の数を sch ごとに）。無ければ空
+sch_summary() {
+    grep -o 'succ on sch [0-9]*' "$1" 2>/dev/null | awk '{ n[$4]++ } END { for (s in n) printf "sch%s に %d 個 ", s, n[s] }'
 }
 
 # 受信部側（summary.txt）の映像 1 系統。$1=summary $2=系統 $3=送った秒数 $4=出力先
@@ -648,7 +795,18 @@ run_stage() { # $1=系統数
     [ "$JA" = PASS ] || { ok=0; perf+=("音声"); }
     [ "$CASE_TX_RC" = 0 ] || { ok=0; perf+=("送信プログラムの終了コード ${CASE_TX_RC}"); }
     echo "  受け側の周期: $(kv consumer.tick_rate_hz "$c") Hz、最大の遅れ $(kv consumer.tick_late_max_ms "$c") ms、5ms 超の遅れ $(kv consumer.ticks_late_over_5ms "$c") 回" | tee -a "${d}/judge.txt"
-    echo "  CPU: 受信部 ${CPU_RX:-?}%、送信 ${CPU_TX:-?}%、受け側 ${CPU_CON:-?}%、全体の使用率 ${CPU_SYS:-?}%（${NCPU} CPU）、steal ${CPU_STEAL:-?}%" | tee -a "${d}/judge.txt"
+    {
+        echo "  CPU（${CPU_WIN:-?} 秒間）: 受信部 ${CPU_RX:-?}%、送信 ${CPU_TX:-?}%、受け側 ${CPU_CON:-?}%、全体の使用率 ${CPU_SYS:-?}%（${NCPU} CPU）、steal ${CPU_STEAL:-?}%"
+        if [ -s "${d}/cpu-threads.txt" ]; then
+            echo "  受信部のスレッドごとの CPU（多い順に 8 つ。${d}/cpu-threads.txt）:"
+            sed -n '2,9p' "${d}/cpu-threads.txt" | sed 's/^/    /'
+        fi
+        echo "  ページフォルト（計測時間中、受信部）: minflt $(kv receiver.minflt_delta "${d}/cpu.txt")、majflt $(kv receiver.majflt_delta "${d}/cpu.txt")。システム全体: 直接回収 $(kv vm.allocstall_delta "${d}/cpu.txt")、compaction の停止 $(kv vm.compact_stall_delta "${d}/cpu.txt")"
+        echo "  到着の途切れ（${d}/stall-analysis.txt）:"
+        grep '^  系統[0-9]: 最大の間隔' "${d}/stall-analysis.txt" | sed 's/^/  /'
+        echo "  MTL のスケジューラへのセッションの割り当て（receiver.log の \"succ on sch\"）: $(sch_summary "${d}/mtl-sch-receiver.txt")"
+        echo "    （${d}/mtl-sch-receiver.txt。スケジューラ 1 つ＝lcore に固定されたスレッド 1 本）"
+    } | tee -a "${d}/judge.txt"
     if [ "$ok" -eq 1 ]; then
         STAGE_RES[$n]=PASS; STAGE_NOTE[$n]="全系統でレート ±2%・欠け 1% 以下・並びの乱れなし"
         MAX_OK=$n
@@ -659,8 +817,12 @@ run_stage() { # $1=系統数
 }
 
 # --- F: 1 系統の送信だけを止める ----------------------------------------------
+# 判定は 3 通り: PASS／FAIL／観測できず（観測できる時間がなかった。受け側や状態 JSON の取得が、停止より
+# 前に終わっていた等）。「観測できず」は FAIL と区別して示すが、終了コードでは合格に数えない
 run_fault() {
-    local n="$1" d="${OUT}/F" k chs="" s c exp ok2=1 ok3=1 ok4=1 sd sg rd st_spec note=""
+    local n="$1" d="${OUT}/F" k chs="" s c exp ok2=1 ok3=1 ok4=1 sd sg rd st_spec note="" age hi f2
+    local obs3=1 obs4=1 obs_st=1
+    F_WHY3=""; F_WHY4=""
     RX_V=(); TX_V=()
     for k in $(seq 1 "$n"); do
         RX_V[$k]="${SAMPLES}/${VSDP[$k]}"; TX_V[$k]="${SAMPLES}/${VSDP[$k]}"
@@ -678,6 +840,29 @@ run_fault() {
         return
     fi
     grep -q "映像 系統${STOP_CH} の送信を止めた" "${d}/tx.log" || { ok2=0; ok3=0; ok4=0; note="送信プログラムが系統${STOP_CH} を止めていない（tx.log）"; }
+
+    # 観測できる時間があったか（受け側の終了時点での「最後の到着からの経過」と、状態 JSON の内容の時刻）
+    age=$(kv "ch${STOP_CH}.last_arrival_age_at_end_ms" "$c")
+    f2=$(kv "ch${STOP_CH}.fields" "$c")
+    hi=$(awk -v h="$HOLD_MS" 'BEGIN { printf "%.1f", h + 16.7 + 5 }')
+    echo "  時刻（送信開始＝0 秒）: 系統${STOP_CH} の停止 ${STOP_AT} 秒（送信側の時計）、受け側の停止 ${CASE_REL_CON_END:-?} 秒（その時点で系統${STOP_CH} の最後の到着から ${age:-?} ms）、状態 JSON の複写 ${CASE_REL_CAP:-?} 秒（内容は ${CASE_CAP_WRITTEN:-?} 秒の時点）" |
+        tee -a "${d}/judge.txt"
+    if num_ok "$f2" "> 0"; then
+        if [ "$(kv "ch${STOP_CH}.stale_events" "$c")" = 0 ] && ! num_ok "$age" "> ${HOLD_MS} + 50"; then
+            obs3=0; F_WHY3="受け側が、系統${STOP_CH} の最後の到着から ${age:-?} ms で終了した（${HOLD_MS} ms を超えるまで読んでいない）"
+        fi
+        if [ "$(kv "ch${STOP_CH}.sig_nosignal_events" "$c")" = 0 ] && ! num_ok "$age" "> 1700"; then
+            obs4=0; F_WHY4="受け側が、系統${STOP_CH} の最後の到着から ${age:-?} ms で終了した（約 1 秒の判定を待っていない）"
+        fi
+    else
+        ok3=0; ok4=0
+        echo "    FAIL: 受け側が系統${STOP_CH} を 1 枚も読めていない" | tee -a "${d}/judge.txt"
+    fi
+    if ! num_ok "$CASE_CAP_WRITTEN" ">= ${STOP_AT} + 1.5"; then
+        obs_st=0; obs4=0
+        F_WHY4="${F_WHY4:+${F_WHY4}／}status-after-stop.json の内容が送信開始から ${CASE_CAP_WRITTEN:-?} 秒の時点のもの（停止 ${STOP_AT} 秒＋1.5 秒より前）"
+    fi
+
     # 確認2: 他の系統は受信を続ける（受け側は送信終了の 2 秒前まで読む）
     for k in $(seq 1 "$n"); do
         [ "$k" = "$STOP_CH" ] && continue
@@ -690,22 +875,29 @@ run_fault() {
             echo "    FAIL: 系統${k} が途中で保持不可になった（保持不可 $(kv "ch${k}.stale_events" "$c") 回、保持不可の周期 $(kv "ch${k}.ticks_nosignal" "$c")、最後のタイル $(kv "ch${k}.tile_final" "$c")）" | tee -a "${d}/judge.txt"
         fi
     done
+    judge_audio "$s" "$c" "${d}/judge.txt"; [ "$JA" = PASS ] || ok2=0
     # 止めた系統（受け側の判断と、受信部の状態表示）
     sd=$(kv "ch${STOP_CH}.stale_delay_ms_last" "$c")
     sg=$(kv "ch${STOP_CH}.sig_nosignal_delay_ms_last" "$c")
     rd=$(kv "video${STOP_CH}.no_signal_delay_ms" "$s")
     {
-        echo "  止めた系統${STOP_CH}: 受信部のフィールド $(kv "video${STOP_CH}.fields" "$s")（並びの乱れ $(kv "video${STOP_CH}.parity_errors" "$s")）、受け側 $(kv "ch${STOP_CH}.fields" "$c") 枚（並びの乱れ $(kv "ch${STOP_CH}.parity_errors" "$c")、逆行 $(kv "ch${STOP_CH}.rtp_backwards" "$c")）"
-        echo "    受け側の「保持不可」（FR-CMP-12、保持上限 ${HOLD_MS} ms）: $(kv "ch${STOP_CH}.stale_events" "$c") 回、最後の到着から ${sd:-?} ms で判断（期待 ${HOLD_MS}〜250。59.94Hz の 1 周期 16.7ms ぶんの遅れを含む）"
+        echo "  止めた系統${STOP_CH}: 受信部のフィールド $(kv "video${STOP_CH}.fields" "$s")（並びの乱れ $(kv "video${STOP_CH}.parity_errors" "$s")）、受け側 ${f2:-?} 枚（並びの乱れ $(kv "ch${STOP_CH}.parity_errors" "$c")、逆行 $(kv "ch${STOP_CH}.rtp_backwards" "$c")）"
+        echo "    受け側の「保持不可」（FR-CMP-12、保持上限 ${HOLD_MS} ms）: $(kv "ch${STOP_CH}.stale_events" "$c") 回、最後の到着から ${sd:-?} ms で判断（期待 ${HOLD_MS}〜${hi}。AC-CMP-08 の出力 1 周期 16.7ms の幅に、受け側の周期の揺れ 5ms を加えた。受け側の周期の最大の遅れ $(kv consumer.tick_late_max_ms "$c") ms）"
         echo "    受信部の状態表示「信号なし」（FR-GUI-11）: 受け側で見て最後の到着から ${sg:-?} ms、受信部の判定 ${rd:-?} ms（期待 900〜1600）、最終状態 $(kv "video${STOP_CH}.state_final" "$s")"
         echo "    最後のタイル: $(kv "ch${STOP_CH}.tile_final" "$c")（期待 nosignal）"
+        [ "$obs3" -eq 0 ] && echo "    確認3 は観測できず: ${F_WHY3}"
+        [ "$obs4" -eq 0 ] && echo "    確認4 は観測できず: ${F_WHY4}"
     } | tee -a "${d}/judge.txt"
-    [ "$(kv "ch${STOP_CH}.stale_events" "$c")" = 1 ] && num_ok "$sd" ">= ${HOLD_MS} && x <= 250" &&
-        [ "$(kv "ch${STOP_CH}.tile_final" "$c")" = nosignal ] || ok3=0
-    [ "$(kv "ch${STOP_CH}.sig_nosignal_events" "$c")" = 1 ] && num_ok "$sg" ">= 900 && x <= 1600" &&
-        num_ok "$rd" ">= 900 && x <= 1600" || ok4=0
+    if [ "$obs3" -eq 1 ]; then
+        [ "$(kv "ch${STOP_CH}.stale_events" "$c")" = 1 ] && num_ok "$sd" ">= ${HOLD_MS} && x <= ${hi}" &&
+            [ "$(kv "ch${STOP_CH}.tile_final" "$c")" = nosignal ] || ok3=0
+    fi
+    if [ "$obs4" -eq 1 ]; then
+        [ "$(kv "ch${STOP_CH}.sig_nosignal_events" "$c")" = 1 ] && num_ok "$sg" ">= 900 && x <= 1600" &&
+            num_ok "$rd" ">= 900 && x <= 1600" || ok4=0
+    fi
     # 2 つの判断は独立（AC-CMP-08）: 保持不可が先に、信号なしが後に来る
-    if [ "$ok3" -eq 1 ] && [ "$ok4" -eq 1 ] && ! num_ok "$sd" "< ${sg}"; then
+    if [ "$obs3" -eq 1 ] && [ "$obs4" -eq 1 ] && [ "$ok3" -eq 1 ] && [ "$ok4" -eq 1 ] && ! num_ok "$sd" "< ${sg}"; then
         ok3=0; ok4=0
         echo "    FAIL: 保持不可（${sd} ms）が信号なし（${sg} ms）より後になった（AC-CMP-08）" | tee -a "${d}/judge.txt"
     fi
@@ -719,12 +911,16 @@ run_fault() {
             st_spec+="${k}:unconfigured:-:-:-;"
         fi
     done
-    echo "  止めた 2.5 秒後の状態 JSON（status-after-stop.json）:" | tee -a "${d}/judge.txt"
-    check_status "${d}/status-after-stop.json" "${st_spec%;}" | sed 's/^/  /' | tee -a "${d}/judge.txt"
-    [ "${PIPESTATUS[0]}" -eq 0 ] || { ok2=0; ok4=0; }
+    echo "  止めた 2.5 秒後の状態 JSON（status-after-stop.json。内容は送信開始から ${CASE_CAP_WRITTEN:-?} 秒の時点）:" | tee -a "${d}/judge.txt"
+    if [ "$obs_st" -eq 1 ]; then
+        check_status "${d}/status-after-stop.json" "${st_spec%;}" | sed 's/^/  /' | tee -a "${d}/judge.txt"
+        [ "${PIPESTATUS[0]}" -eq 0 ] || { ok2=0; ok4=0; }
+    else
+        echo "    観測できず（停止の後に書かれた内容ではない）" | tee -a "${d}/judge.txt"
+    fi
     [ "$ok2" -eq 1 ] && F_C2=PASS
-    [ "$ok3" -eq 1 ] && F_C3=PASS
-    [ "$ok4" -eq 1 ] && F_C4=PASS
+    if [ "$ok3" -eq 0 ]; then F_C3=FAIL; elif [ "$obs3" -eq 0 ]; then F_C3=観測できず; else F_C3=PASS; fi
+    if [ "$ok4" -eq 0 ]; then F_C4=FAIL; elif [ "$obs4" -eq 0 ]; then F_C4=観測できず; else F_C4=PASS; fi
     F_NOTE="${note:-映像 ${n} 系統で系統${STOP_CH} を停止: 保持不可 ${sd:-?} ms、信号なし ${sg:-?} ms（受信部 ${rd:-?} ms）}"
     say "  F: 確認2 ${F_C2}／確認3 ${F_C3}／確認4 ${F_C4}"
 }
@@ -766,14 +962,43 @@ run_badsdp() {
             echo "  系統${k}: 受信部 config_state=$(kv "video${k}.config_state" "$s")、理由「$(kv "video${k}.reason" "$s")」／受け側のタイル $(kv "ch${k}.tile_final" "$c")（映像 $(kv "ch${k}.fields" "$c") 枚）"
             grep -m1 "映像 系統${k}: SDP 拒否" "${d}/receiver.log" | sed 's/^/    ログ: /'
         done
-        echo "  受信部の結果: receiver.result=$(kv receiver.result "$s")、終了コード ${CASE_RX_RC}（期待 2＝拒否した SDP がある）"
     } | tee -a "${d}/judge.txt"
     for k in 3 4; do
         [ "$(kv "video${k}.config_state" "$s")" = rejected ] && [ -n "$(kv "video${k}.reason" "$s")" ] &&
             [ "$(kv "ch${k}.tile_final" "$c")" = rejected ] && [ "$(kv "ch${k}.fields" "$c")" = 0 ] &&
             grep -q "映像 系統${k}: SDP 拒否" "${d}/receiver.log" || ok=0
     done
-    [ "$(kv receiver.result "$s")" = 2 ] && [ "$CASE_RX_RC" = 2 ] || ok=0
+    # 受信部の結果: 受信部が自分で書いた receiver.result（summary）と、終了直前のログ「結果:」で判定する。
+    # 終了コードは timeout を通して得るため、timeout の実装によっては受信部の値が残らない（1b の初回の
+    # 検証では 124＝timeout の値になった）。終了コードは参考として示し、受信部の値と食い違うときだけ FAIL にする
+    local res line
+    res=$(kv receiver.result "$s")
+    line=$(grep -m1 '^結果: ' "${d}/receiver.log")
+    {
+        echo "  受信部の結果: receiver.result=${res:-なし}（期待 2＝拒否した SDP がある）、ログ「${line:-（なし）}」"
+        echo "    終了コード ${CASE_RX_RC}（停止に ${CASE_RX_STOP_S:-?} 秒。timeout ${TO_KEEP[*]:-（--preserve-status なし）}。${TIMEOUT_VER:-?}）"
+    } | tee -a "${d}/judge.txt"
+    [ "$res" = 2 ] || ok=0
+    if [ -n "$line" ] && ! grep -q '^結果: 拒否した SDP がある' <<<"$line"; then
+        ok=0; echo "    FAIL: ログの「結果:」が receiver.result=2 と食い違う" | tee -a "${d}/judge.txt"
+    fi
+    case "$CASE_RX_RC" in
+        2) ;;
+        124)
+            if [ ${#TO_KEEP[@]} -eq 0 ]; then
+                echo "    注意: 終了コード 124 は timeout の値（この timeout は --preserve-status を使えない）。判定は receiver.result とログで行った" | tee -a "${d}/judge.txt"
+            else
+                ok=0; echo "    FAIL: --preserve-status を付けても終了コードが 124（期待 2）" | tee -a "${d}/judge.txt"
+            fi
+            ;;
+        *)
+            if num_ok "$CASE_RX_RC" ">= 128"; then
+                echo "    注意: 受信部は停止の途中で強制終了された（終了コード ${CASE_RX_RC}、停止に ${CASE_RX_STOP_S:-?} 秒）。判定は receiver.result で行った" | tee -a "${d}/judge.txt"
+            else
+                ok=0; echo "    FAIL: 終了コード ${CASE_RX_RC} が receiver.result=${res:-なし} と食い違う" | tee -a "${d}/judge.txt"
+            fi
+            ;;
+    esac
     echo "  受信中の状態 JSON（status-running.json）:" | tee -a "${d}/judge.txt"
     check_status "${d}/status-running.json" \
         "1:active:receiving:${VSDP[1]}:${VPORT[1]};2:active:receiving:${VSDP[2]}:${VPORT[2]};3:rejected:rejected:ng-video-rgb.sdp:-;4:rejected:rejected:-:-" |
@@ -820,7 +1045,7 @@ check_channels() { # $1=P の系統数
     [ "$ok" -eq 1 ] && C1=PASS || C1=FAIL
 }
 
-C1=未実施; C6=未実施; F_C2=未実施; F_C3=未実施; F_C4=未実施; B_C5=未実施
+C1=未実施; C6=未実施; F_C2=未実施; F_C3=未実施; F_C4=未実施; B_C5=未実施; F_WHY3=""; F_WHY4=""
 F_NOTE=""; B_NOTE=""; FN_USED=""
 for sc in $SCENARIOS; do
     case "$sc" in
@@ -878,8 +1103,8 @@ cleanup  # hugepages と共有メモリをここで戻す（EXIT でも呼ばれ
     say "単体試験（SDP、共有メモリ）                           : ${RESULT[U]}  ${REASON[U]}"
     say "確認1 系統番号の一貫性（設定・ログ・統計・共有メモリ）: ${C1}  P${LAST_P:-?} の結果（${OUT}/P${LAST_P:-?}/channels.txt）"
     say "確認2 1 系統の送信停止で他の系統が受信を続ける        : ${F_C2}  ${F_NOTE}"
-    say "確認3 停止した系統を約 200ms で「保持不可」と判断     : ${F_C3}  受け側（FR-CMP-12、AC-CMP-08）"
-    say "確認4 同じ操作で約 1 秒後に「信号なし」               : ${F_C4}  受信部の状態表示（FR-GUI-11）"
+    say "確認3 停止した系統を約 200ms で「保持不可」と判断     : ${F_C3}  受け側（FR-CMP-12、AC-CMP-08）${F_WHY3:+  観測できなかった理由: ${F_WHY3}}"
+    say "確認4 同じ操作で約 1 秒後に「信号なし」               : ${F_C4}  受信部の状態表示（FR-GUI-11）${F_WHY4:+  観測できなかった理由: ${F_WHY4}}"
     say "確認5 不正な SDP が 1 つあっても他の系統は起動        : ${B_C5}  ${B_NOTE}"
     say "確認6 第1／第2が交互・rtp_timestamp が単調増加        : ${C6}  受け側で全系統（P${LAST_P:-?}）"
     hr
@@ -888,11 +1113,14 @@ cleanup  # hugepages と共有メモリをここで戻す（EXIT でも呼ばれ
         [ -n "${STAGE_RES[$n]:-}" ] || continue
         say "  映像 ${n} 系統＋音声: ${STAGE_RES[$n]}  ${STAGE_NOTE[$n]}"
         [ -s "${OUT}/P${n}/cpu.txt" ] &&
-            say "      CPU: 受信部 $(kv cpu.receiver_pct "${OUT}/P${n}/cpu.txt")%、送信 $(kv cpu.tx_pct "${OUT}/P${n}/cpu.txt")%、受け側 $(kv cpu.consumer_pct "${OUT}/P${n}/cpu.txt")%、全体 $(kv cpu.system_busy_pct "${OUT}/P${n}/cpu.txt")%（${NCPU} CPU）、steal $(kv cpu.steal_pct "${OUT}/P${n}/cpu.txt")%"
+            say "      CPU（$(kv window_s "${OUT}/P${n}/cpu.txt") 秒間）: 受信部 $(kv cpu.receiver_pct "${OUT}/P${n}/cpu.txt")%、送信 $(kv cpu.tx_pct "${OUT}/P${n}/cpu.txt")%、受け側 $(kv cpu.consumer_pct "${OUT}/P${n}/cpu.txt")%、全体 $(kv cpu.system_busy_pct "${OUT}/P${n}/cpu.txt")%（${NCPU} CPU）、steal $(kv cpu.steal_pct "${OUT}/P${n}/cpu.txt")%"
+        [ -s "${OUT}/P${n}/cpu-threads.txt" ] &&
+            say "      受信部で最も忙しいスレッド: $(sed -n '2p' "${OUT}/P${n}/cpu-threads.txt" | sed 's/^ *//')"
+        say "      MTL のスケジューラ: $(sch_summary "${OUT}/P${n}/mtl-sch-receiver.txt")"
         for k in $(seq 1 "$n"); do
             s="${OUT}/P${n}/summary.txt"
             [ -s "$s" ] || continue
-            say "      系統${k}: $(kv "video${k}.rate_fps" "$s")/s、欠け $(kv "video${k}.incomplete" "$s")/$(kv "video${k}.fields" "$s")、パケット損失 $(kv "video${k}.mtl.a.lost" "$s")、MTL の取り出し失敗 $(kv "video${k}.mtl.slot_get_frame_fail" "$s")、複写 平均 $(kv "video${k}.ipc.copy_ms_avg" "$s") ms"
+            say "      系統${k}: $(kv "video${k}.rate_fps" "$s")/s、欠け $(kv "video${k}.incomplete" "$s")/$(kv "video${k}.fields" "$s")、パケット損失 $(kv "video${k}.mtl.a.lost" "$s")、MTL の取り出し失敗 $(kv "video${k}.mtl.slot_get_frame_fail" "$s")、複写 平均 $(kv "video${k}.ipc.copy_ms_avg" "$s") ms／最大 $(kv "video${k}.ipc.copy_ms_max" "$s") ms"
         done
     done
     say "  成立した最大の系統数: ${MAX_OK}（STAGES=\"${STAGES}\"）"
@@ -904,6 +1132,6 @@ say "保存先: ${OUT}"
 
 FAILS=0
 for x in "${RESULT[U]}" "$C1" "$F_C2" "$F_C3" "$F_C4" "$B_C5" "$C6"; do
-    [ "$x" = FAIL ] && FAILS=$((FAILS + 1))
+    case "$x" in FAIL|観測できず) FAILS=$((FAILS + 1)) ;; esac
 done
 [ "$FAILS" -eq 0 ] && exit 0 || exit 1

@@ -166,6 +166,7 @@ if (seq && mv_ipc_video_read(h, seq, &meta, &px) == 0) {
 - 受信部の状態表示（`sig`）が「信号なし」に変わった時点（`FR-GUI-11`。上と独立に動くこと、`AC-CMP-08`）
 - 系統番号の一貫性（共有メモリの名前・ヘッダ・スロット・送信プログラムが画素に書いた系統番号）
 - 到着から取り出しまでの遅れ、読んでいる間の上書き、取り出しが間に合わず読めなかった枚数
+- 終了時点での、系統ごとの最後の到着からの経過（`chN.last_arrival_age_at_end_ms`。保持不可・信号なしを観測できる時間があったかの判断に使う）
 
 ```bash
 mv-ipc-consumer --prefix multiviewer --channels 1,2,3,4 --duration 30 --summary consumer.txt --events events.txt
