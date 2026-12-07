@@ -4,11 +4,13 @@
 #
 # MultiViewer ステップ1b ― 受信部の 4 系統化と、合成部への受け渡し（共有メモリ）の検証
 # MultiViewer ステップ1c ― MTL のスケジューラの分割の検証（SCENARIOS=S）
+# MultiViewer ステップ1d ― 送信側を 2 スケジューラに分けて 4 系統 59.940/s を測る（SCENARIOS=T）
 # （VM のループバック、検証専用）
 #
 # 実行方法（リポジトリの最上位で）:
 #   sudo bash setup/mtl-loopback/run-receiver-1b-loopback.sh               （1b: P F B）
 #   sudo SCENARIOS=S bash setup/mtl-loopback/run-receiver-1b-loopback.sh   （1c: S）
+#   sudo SCENARIOS=T bash setup/mtl-loopback/run-receiver-1b-loopback.sh   （1d: T）
 #
 # 前提: setup/verify-environment.sh で MTL を /opt/multiviewer-verify/prefix に導入済みであること。
 #       ステップ1a の検証（run-receiver-loopback.sh）と同じ仕組みで動く。
@@ -43,11 +45,29 @@
 #           送信の CPU（残りの CPU。--cpus）を分けて指定する。送信は lcore を使わずスレッドで動かす
 #           （MTL のプロセス間の lcore 管理は lcore の番号で行うため、2 つのプロセスが lcore を明示すると
 #           取り合いになる）。送信が 59.94/s を出せなかった構成は「判定できず」とする
+#        T  ステップ1d: 送信を 2 つのスケジューラに分けて（帯域枠 1300）、映像 4 系統＋音声を 59.940/s で
+#           送り、受信部を測る。見る 3 点は S と同じ（判定の基準も同じ）。構成は 4 vCPU に収まるもの:
+#             t1（主）  受信部 スケジューラ 1 個（lcore 1、帯域枠は MTL の既定）／送信 2 個（CPU 2,3）
+#             t2（参考）受信部 2 個（lcore 1-2、帯域枠 2600）／送信 2 個（CPU 0,3）。ビジーポーリングの
+#                       スレッドが 4 本で 4 CPU をすべて使う
+#           送信が 2 つのスケジューラに分かれたか（作業A の修正の確認）を tx.log から確かめる。
+#           全体の CPU 使用率が 97% 以上、または steal が 2% 以上で成立しなかった構成は「測定不能」
+#           （VM の CPU が足りず、受信部の性能を測れていない）。送信が 59.94/s を出せなかった構成は
+#           「判定できず」。ステップ1c の 4 系統の頭打ちが送信側だった理由は、MTL が送信の 1080i の
+#           帯域を 1 系統 647 Mbps と数えるため（受信は 1294）。帯域枠 2600 では送信は 1 つに収まる
 #   7) 判定のまとめ（report.txt）。確認1（系統番号の一貫性）と確認6（第1／第2の交互、
 #      rtp_timestamp の単調増加）は P の結果から判定する
 #   メモリの記録（ステップ1c）: 実行中ずっと、1 秒ごとに hugepages と通常のメモリ（/proc/meminfo）、
 #      受信部・送信・受け側の RSS と hugepages、/dev/shm の使用量を memory.csv に残し、
-#      段階（フェーズ）ごとの要約を memory-summary.txt に出す（記録のみ。上限・下限の判定はしない）
+#      段階（フェーズ）ごとの要約を memory-summary.txt に出す（記録のみ）
+#   hugepages の上限・下限（NFR-DEP-12、ステップ1d）: hugepages を増やす前に、確保後の hugepages が
+#      搭載メモリ（MemTotal）の HP_MAX_PCT% 以下であること（上限）と、確保後に残る通常のメモリ
+#      （MemAvailable − 増やす量）が MEM_RESERVE_MB 以上であること（下限）を確かめる。どちらかを
+#      満たさなければ確保せずに、理由を出して中止する（勝手に減らして続行しない。以前の「足りなければ
+#      512 ページに下げる」はやめた）。カーネルが一部しか確保できなかった場合も、元に戻して中止する。
+#      要件定義書に数値は無いため、値はこのスクリプトの検証用の既定値（本番の値は人が決める）
+#   環境の記録（ステップ1d、env.txt）: /dev/dri、vainfo、ffmpeg のエンコーダ（h264_vaapi・libx264・
+#      h264_qsv）、CPU の scaling_governor。確認するだけで、導入も設定の変更もしない
 #
 # このスクリプトがやらないこと:
 #   - ネットワーク設定の変更（ip・tc・netplan・ethtool・sysctl net.* を使わない）
@@ -60,8 +80,9 @@
 # VM では ST2022-7（2 ポート）の確認はしない（ステップ1a と同じ理由。実機で行う）。
 #
 # 環境変数（省略可）:
-#   HUGEPAGES_2M   確保する 2MiB ページ数の目標（既定 1024 = 2GiB。足りなければ 512 まで下げる）
-#   MEM_RESERVE_MB hugepages に回さず OS 用に残すメモリ（既定 768）
+#   HUGEPAGES_2M   確保する 2MiB ページ数（既定 1024 = 2GiB。空きがこれ未満なら差を増やす。減らして続行しない）
+#   HP_MAX_PCT     NFR-DEP-12 の上限: 確保後の hugepages ÷ MemTotal（既定 30%）
+#   MEM_RESERVE_MB NFR-DEP-12 の下限: 確保後に残す通常のメモリ（MemAvailable − 増やす量。既定 2048 MiB）
 #   RUN_S          各試験で送信する秒数（既定 20。STOP_AT + 6 以上）
 #   SETTLE_S       送信を止めてから受信部を止めるまでの秒数（既定 4）
 #   STAGES         P で試す映像の系統数（既定 "1 2 4"）
@@ -78,14 +99,23 @@
 #   SPLIT_RUN_S    S で各構成を送信する秒数（既定 30。MTL の統計（10 秒ごと）を 2 回以上取るため）
 #   PLANS          構成を直接指定する（既定は SPLITS と CPU の数から自動で決める）。空白で区切り、1 つを
 #                  「名前:受信部の帯域枠:受信部の lcore:送信の CPU:送信の帯域枠」で書く（帯域枠 0＝MTL の既定）
-#                  例 PLANS="s2:2600:1-2:4,5:2600 s4:1300:1-4:0,5:2600"
+#                  例 PLANS="s2:2600:1-2:4,5:1300 s4:1300:1-4:0,5:1300"
+#                  送信の帯域枠は 1300 で 2 つに分かれる（1080i の送信は 1 系統 647 Mbps。ステップ1d）
+#   ステップ1d（T）:
+#   T_PLANS        T で試す構成（既定 "t1 t2"）。t1・t2・t2x の名前か、PLANS と同じ形式で書く。
+#                    t1  = t1:0:1:2,3:1300      受信部 1 個、送信 2 個（主）
+#                    t2  = t2:2600:1-2:0,3:1300 受信部 2 個、送信 2 個（参考。CPU が重ならない組み合わせ）
+#                    t2x = t2x:2600:1-2:2,3:1300 依頼の表どおり（受信部の lcore 2 と送信の CPU 2 が重なる）
+#                  最初の構成で T を判定し、2 つ目以降は参考とする
 #
-# ログの保存先: /opt/multiviewer-verify/logs/receiver-1b-<日時>（S を含むときは receiver-1c-<日時>）
+# ログの保存先: /opt/multiviewer-verify/logs/receiver-1b-<日時>（S を含むときは receiver-1c-<日時>、
+#               T を含むときは receiver-1d-<日時>）
 #
-# 終了コード: 0=判定がすべて PASS / 1=FAIL、または「観測できず」あり / 3=準備失敗・安全確認で中止
+# 終了コード: 0=判定がすべて PASS / 1=FAIL、または「観測できず」「判定できず」「測定不能」あり / 3=準備失敗・安全確認で中止
 #   性能（P）で 4 系統が成立しないことは FAIL に数えない（VM の性能の記録として残す）
 #   S は、分割した構成（2・4）で 2 点目（スケジューラの分散）が成り立ち、かつ成立した構成（1・3 点目が
 #   成り立ち、2 点目が成り立つか対象外）が 1 つ以上あれば PASS。送信が 59.94/s を出せなかった構成は「判定できず」
+#   T は、最初の構成（既定 t1）が成立すれば PASS。あわせて、送信が 2 つのスケジューラに分かれたか（作業A）を判定する
 #   「観測できず」: 観測できる時間がなかった（例: 受け側が送信の停止より前に終わっていた）。FAIL とは
 #   区別して理由とともに示す。各試験の実際の時刻は timeline.txt に残る
 # =============================================================================
@@ -97,7 +127,7 @@ PREFIX="${VERIFY_ROOT}/prefix"
 WORK_DIR="${VERIFY_ROOT}/receiver-1b"
 TS="$(date +%Y%m%d-%H%M%S)"
 SCENARIOS="${SCENARIOS:-P F B}"
-case " ${SCENARIOS} " in *" S "*) LOG_TAG="receiver-1c" ;; *) LOG_TAG="receiver-1b" ;; esac
+case " ${SCENARIOS} " in *" T "*) LOG_TAG="receiver-1d" ;; *" S "*) LOG_TAG="receiver-1c" ;; *) LOG_TAG="receiver-1b" ;; esac
 OUT="${VERIFY_ROOT}/logs/${LOG_TAG}-${TS}"
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_DIR="$(cd "${SCRIPT_DIR}/../.." && pwd)"
@@ -111,8 +141,12 @@ TEST_IPC_BIN="${WORK_DIR}/test_ipc"
 TX_BIN="${WORK_DIR}/mtl-st2110-tx"
 
 HUGEPAGES_2M="${HUGEPAGES_2M:-1024}"
-HUGEPAGES_MIN=512
-MEM_RESERVE_MB="${MEM_RESERVE_MB:-768}"
+# NFR-DEP-12（ステップ1d）。要件定義書に数値は無いため検証用の既定値。付録F-9 では MemTotal 7,422 MiB に
+# 2,048 MiB（27.6%）を確保した状態でメモリ不足に至った（Hyper-V の動的メモリによる回収も疑われる）。
+# 上限は「1b〜1c と同じ 2GiB を 8GiB の VM で確保できる」値、下限は確保後に受信部・送信・受け側・OS が
+# 動く量（1c の memory.csv の実測で見直す）
+HP_MAX_PCT="${HP_MAX_PCT:-30}"
+MEM_RESERVE_MB="${MEM_RESERVE_MB:-2048}"
 RUN_S="${RUN_S:-20}"
 SETTLE_S="${SETTLE_S:-4}"
 STAGES="${STAGES:-1 2 4}"
@@ -124,6 +158,10 @@ PREFLIGHT_ONLY="${PREFLIGHT_ONLY:-0}"
 SPLITS="${SPLITS:-1 2 4}"
 SPLIT_RUN_S="${SPLIT_RUN_S:-30}"
 PLANS="${PLANS:-}"
+T_PLANS="${T_PLANS:-t1 t2}"
+# T で「測定不能」とする目安（成立しなかった構成について。CPU が足りずに受信部を測れていない）
+T_SYS_FULL_PCT=97
+T_STEAL_PCT=2
 # MTL が「忙しい」とみなす cpu busy の閾値（lib/src/st2110/st_rx_video_session.h の
 # rx_video_session_is_cpu_busy。cpu busy＝スケジューラの 1 周の平均時間 ÷（パケット間隔 × 3）× 100）
 MTL_BUSY_LIMIT=95
@@ -418,6 +456,9 @@ timeout --preserve-status 5 true >/dev/null 2>&1 && TO_KEEP=(--preserve-status)
 num_ok "$RUN_S" ">= ${STOP_AT} + 6" || die "RUN_S（${RUN_S}）は STOP_AT（${STOP_AT}）+ 6 以上にしてください。"
 [[ "$SPLIT_RUN_S" =~ ^[0-9]+$ ]] && [ "$SPLIT_RUN_S" -ge 15 ] || die "SPLIT_RUN_S（${SPLIT_RUN_S}）は 15 以上の整数にしてください（MTL の統計は 10 秒ごと）。"
 case "$STOP_CH" in 1|2|3|4) ;; *) die "STOP_CH は 1〜4" ;; esac
+[[ "$HUGEPAGES_2M" =~ ^[0-9]+$ ]] && [ "$HUGEPAGES_2M" -ge 1 ] || die "HUGEPAGES_2M（${HUGEPAGES_2M}）は 1 以上の整数にしてください。"
+[[ "$HP_MAX_PCT" =~ ^[0-9]+$ ]] && [ "$HP_MAX_PCT" -ge 1 ] && [ "$HP_MAX_PCT" -le 90 ] || die "HP_MAX_PCT（${HP_MAX_PCT}）は 1〜90 の整数にしてください。"
+[[ "$MEM_RESERVE_MB" =~ ^[0-9]+$ ]] || die "MEM_RESERVE_MB（${MEM_RESERVE_MB}）は整数（MiB）にしてください。"
 
 ARCH=$(gcc -dumpmachine 2>/dev/null || echo x86_64-linux-gnu)
 export PKG_CONFIG_PATH="${PREFIX}/lib/pkgconfig:${PREFIX}/lib/${ARCH}/pkgconfig:${PREFIX}/lib64/pkgconfig:${PREFIX}/share/pkgconfig"
@@ -442,6 +483,36 @@ NCPU=$(nproc 2>/dev/null || echo 1)
 HAVE_PY=0
 command -v python3 >/dev/null 2>&1 && HAVE_PY=1
 
+# --- 符号化の判断材料（ステップ1d。確認するだけ。導入も設定の変更もしない）---------------------
+# 全文は別のファイルに残し、env.txt には 1 行ずつ要約を出す
+DRI_LINE="無し（/dev/dri が無い。GPU が VM に渡されていない）"
+if [ -d /dev/dri ]; then
+    ls -l /dev/dri >"${OUT}/dev-dri.txt" 2>&1
+    DRI_LINE="あり（$(awk 'NR > 1 && NF >= 9 { printf "%s%s %s %s:%s", s, $NF, $1, $3, $4; s = "、" }' "${OUT}/dev-dri.txt")）"
+fi
+if command -v vainfo >/dev/null 2>&1; then
+    timeout 10 vainfo >"${OUT}/vainfo.txt" 2>&1
+    VA_RC=$?
+    VA_LINE="あり（$(command -v vainfo)、終了コード ${VA_RC}。$(grep -m1 -o 'Driver version: .*' "${OUT}/vainfo.txt" 2>/dev/null || grep -m1 -iE 'error|fail|cannot' "${OUT}/vainfo.txt" 2>/dev/null | cut -c1-120)。H.264 のエンコードのエントリポイント $(grep -cE 'VAProfileH264.*VAEntrypointEncSlice' "${OUT}/vainfo.txt" 2>/dev/null) 件、VideoProc $(grep -c 'VAEntrypointVideoProc' "${OUT}/vainfo.txt" 2>/dev/null) 件。全文 vainfo.txt）"
+else
+    VA_LINE="無し（vainfo が導入されていない。導入しない）"
+fi
+# ffmpeg のエンコーダ。$1=ffmpeg のパス $2=出力先
+ff_enc() {
+    timeout 20 "$1" -hide_banner -encoders >"$2" 2>&1
+    printf 'h264_vaapi %s、libx264 %s、h264_qsv %s' \
+        "$(grep -qw h264_vaapi "$2" && echo あり || echo なし)" "$(grep -qw libx264 "$2" && echo あり || echo なし)" \
+        "$(grep -qw h264_qsv "$2" && echo あり || echo なし)"
+}
+FF_LINE=""
+[ -x "${PREFIX}/bin/ffmpeg" ] && FF_LINE="検証用 ${PREFIX}/bin/ffmpeg: $(ff_enc "${PREFIX}/bin/ffmpeg" "${OUT}/ffmpeg-encoders-verify.txt")"
+if command -v ffmpeg >/dev/null 2>&1 && [ "$(command -v ffmpeg)" != "${PREFIX}/bin/ffmpeg" ]; then
+    FF_LINE+="${FF_LINE:+／}システム $(command -v ffmpeg): $(ff_enc "$(command -v ffmpeg)" "${OUT}/ffmpeg-encoders-system.txt")"
+fi
+[ -n "$FF_LINE" ] || FF_LINE="無し（ffmpeg が見つからない）"
+GOV_F=/sys/devices/system/cpu/cpu0/cpufreq/scaling_governor
+GOV_LINE=$( [ -r "$GOV_F" ] && cat "$GOV_F" 2>/dev/null || echo "無し（${GOV_F} が無い。cpufreq が無い VM では通常）" )
+
 {
     say "日時                : $(date '+%Y-%m-%d %H:%M:%S %z')"
     say "ホスト              : $(uname -n)  カーネル $(uname -r)"
@@ -460,12 +531,17 @@ command -v python3 >/dev/null 2>&1 && HAVE_PY=1
         say "リポジトリ          : $(git -C "$REPO_DIR" rev-parse --short HEAD)"
     fi
     say "設定                : RUN_S=${RUN_S} SETTLE_S=${SETTLE_S} STAGES=\"${STAGES}\" SCENARIOS=\"${SCENARIOS}\" FAULT_N=${FAULT_N} STOP_CH=${STOP_CH} STOP_AT=${STOP_AT}"
-    say "                      HUGEPAGES_2M=${HUGEPAGES_2M} MEM_RESERVE_MB=${MEM_RESERVE_MB} AUDIO_SDP_NAME=${AUDIO_SDP_NAME}"
+    say "                      HUGEPAGES_2M=${HUGEPAGES_2M} HP_MAX_PCT=${HP_MAX_PCT} MEM_RESERVE_MB=${MEM_RESERVE_MB} AUDIO_SDP_NAME=${AUDIO_SDP_NAME}"
     say "系統と SDP          : 1=${VSDP[1]}（:${VPORT[1]}）2=${VSDP[2]}（:${VPORT[2]}）3=${VSDP[3]}（:${VPORT[3]}）4=${VSDP[4]}（:${VPORT[4]}）"
     say "共有メモリ          : /dev/shm/${IPC_PREFIX}-video1〜4、/dev/shm/${IPC_PREFIX}-audio（試験中のみ）"
     say "lcore               : P・F・B は指定しない（MTL を使う 2 つのプロセスの lcore は MTL の共有メモリの管理に任せる）"
     say "                      S は受信部に lcore（CPU 1〜s）、送信に CPU（--cpus。lcore を使わずスレッドで動かす）を指定"
     say "設定（S）           : SPLITS=\"${SPLITS}\" SPLIT_RUN_S=${SPLIT_RUN_S} PLANS=\"${PLANS}\""
+    say "設定（T）           : T_PLANS=\"${T_PLANS}\"（測定不能の目安: 全体 ${T_SYS_FULL_PCT}% 以上、または steal ${T_STEAL_PCT}% 以上）"
+    say "/dev/dri            : ${DRI_LINE}"
+    say "vainfo              : ${VA_LINE}"
+    say "ffmpeg エンコーダ   : ${FF_LINE}"
+    say "scaling_governor    : ${GOV_LINE}"
 } | tee "${OUT}/env.txt"
 
 [ "$LO_UP" -eq 1 ] || die "lo が UP になっていません。本スクリプトはネットワーク設定を変更しないため、ここで止めます。"
@@ -539,7 +615,32 @@ PF_TX=$?
 sed -n '/安全確認/,$p' "${OUT}/preflight-receiver.txt"
 [ "$PF_RX" -eq 0 ] && [ "$PF_TX" -eq 0 ] ||
     die "安全確認で中止しました（${OUT}/preflight-receiver.txt、preflight-tx.txt）。hugepages もネットワーク設定も変更していません。"
+# --- NFR-DEP-12: hugepages の上限・下限（読み取りのみ。確保はしない）------------------------
+# HP_ADD（増やすページ数）、HP_NEW_NR（確保後の nr_hugepages）、HP_OK（1=上限・下限とも満たす）を決め、
+# 判断の根拠を表示する。増やす必要が無ければ（空きが HUGEPAGES_2M 以上）確保しないので中止の対象ではない
+hp_check() {
+    local nr free total_mb avail_mb after_mb max_mb left_mb up lo
+    nr=$(cat "$HP_NR"); free=$(cat "${HP_DIR}/free_hugepages")
+    total_mb=$(( $(meminfo_kb MemTotal) / 1024 )); avail_mb=$(( $(meminfo_kb MemAvailable) / 1024 ))
+    HP_ADD=$(( HUGEPAGES_2M - free )); [ "$HP_ADD" -lt 0 ] && HP_ADD=0
+    HP_NEW_NR=$(( nr + HP_ADD ))
+    after_mb=$(( HP_NEW_NR * 2 )); max_mb=$(( total_mb * HP_MAX_PCT / 100 )); left_mb=$(( avail_mb - HP_ADD * 2 ))
+    [ "$after_mb" -le "$max_mb" ] && up=OK || up=NG
+    [ "$left_mb" -ge "$MEM_RESERVE_MB" ] && lo=OK || lo=NG
+    HP_OK=0; [ "$up" = OK ] && [ "$lo" = OK ] && HP_OK=1
+    say "hugepages（2MiB）: 現在 nr=${nr} free=${free}、必要な空き ${HUGEPAGES_2M} ページ（受信部と送信の 2 プロセスで使う）→ 増やす量 ${HP_ADD} ページ（$(( HP_ADD * 2 )) MiB）"
+    say "NFR-DEP-12 の確認（確保する前に。値は検証用の既定値）:"
+    say "  上限: 確保後の hugepages ${after_mb} MiB（${HP_NEW_NR} ページ）≦ MemTotal ${total_mb} MiB の ${HP_MAX_PCT}%＝${max_mb} MiB … ${up}"
+    say "  下限: 確保後に残る通常のメモリ MemAvailable ${avail_mb} − $(( HP_ADD * 2 )) ＝ ${left_mb} MiB ≧ ${MEM_RESERVE_MB} MiB … ${lo}"
+    HP_WHY=""
+    [ "$up" = OK ] || HP_WHY+="確保後の hugepages ${after_mb} MiB が上限 ${max_mb} MiB（MemTotal の ${HP_MAX_PCT}%）を超える。"
+    [ "$lo" = OK ] || HP_WHY+="確保後に残る通常のメモリ ${left_mb} MiB が下限 ${MEM_RESERVE_MB} MiB を下回る。"
+}
+
 if [ "$PREFLIGHT_ONLY" = "1" ]; then
+    hr
+    say "（参考）本番の実行で hugepages を確保するときの判断（PREFLIGHT_ONLY では確保しない）:"
+    hp_check | sed 's/^/  /'
     hr
     say "PREFLIGHT_ONLY=1 のため、ここで終了します（hugepages も MTL も触っていません）。"
     say "単体試験: ${RESULT[U]}  ${REASON[U]}"
@@ -548,38 +649,33 @@ if [ "$PREFLIGHT_ONLY" = "1" ]; then
 fi
 
 # -----------------------------------------------------------------------------
-# 5) hugepages の一時確保（足りていれば何もしない）
+# 5) hugepages の一時確保（NFR-DEP-12 の上限・下限を確かめてから。満たさなければ確保せずに中止）
 # -----------------------------------------------------------------------------
 hr
 phase "hugepages の確保"
-hp_nr=$(cat "$HP_NR")
-hp_free=$(cat "${HP_DIR}/free_hugepages")
-say "hugepages（2MiB）: 現在 nr=${hp_nr} free=${hp_free}、目標 free>=${HUGEPAGES_2M}（受信部と送信の 2 プロセスで使う）"
-if [ "$hp_free" -ge "$HUGEPAGES_2M" ]; then
-    say "  足りているため変更しません。"
+hp_check >"${OUT}/hugepages-check.txt"
+cat "${OUT}/hugepages-check.txt"
+if [ "$HP_ADD" -eq 0 ]; then
+    say "  空きが足りているため確保しません（変更なし）。"
+    [ "$HP_OK" -eq 1 ] || say "  注意: 既にある hugepages が上の上限・下限を満たしていません（このスクリプトが確保したものではないため、変更しません）。"
+elif [ "$HP_OK" -ne 1 ]; then
+    die "NFR-DEP-12: hugepages を確保せずに中止します。${HP_WHY}
+  対処: VM のメモリを増やす（付録F-9 の対処）か、必要なページ数を見直して HUGEPAGES_2M で指定してください
+  （前回の実使用は memory-summary.txt の「hp 使用（最大）」）。上限・下限の値は HP_MAX_PCT・MEM_RESERVE_MB で
+  変えられますが、勝手に減らして続行することはしません。hugepages は変更していません。"
 else
-    avail_mb=$(( $(meminfo_kb MemAvailable) / 1024 ))
-    need=$HUGEPAGES_2M
-    add=$(( need - hp_free ))
-    if [ $(( avail_mb - add * 2 )) -lt "$MEM_RESERVE_MB" ]; then
-        need=$HUGEPAGES_MIN
-        add=$(( need - hp_free ))
-        say "  メモリに余裕がないため、目標を ${need} ページに下げます（MemAvailable ${avail_mb} MiB）。"
-    fi
-    if [ "$add" -gt 0 ] && [ $(( avail_mb - add * 2 )) -lt "$MEM_RESERVE_MB" ]; then
-        die "hugepages を ${add} ページ（$(( add * 2 )) MiB）増やすと、OS 用に残すメモリ（${MEM_RESERVE_MB} MiB）を割り込みます（MemAvailable ${avail_mb} MiB）。"
-    fi
-    if [ "$add" -gt 0 ]; then
-        HP_ORIG=$hp_nr
-        echo "$HP_ORIG" >"${OUT}/hugepages-orig.txt"
-        say "  一時的に nr_hugepages を ${hp_nr} → $(( hp_nr + add )) にします（終了時に ${HP_ORIG} へ戻します）。"
-        say "  ※ 万一戻らなかった場合: echo ${HP_ORIG} | sudo tee ${HP_NR}"
-        HP_CHANGED=1
-        echo $(( hp_nr + add )) >"$HP_NR" || die "nr_hugepages に書けませんでした。"
-        hp_free=$(cat "${HP_DIR}/free_hugepages")
-        say "  確保後: nr=$(cat "$HP_NR") free=${hp_free}"
-        [ "$hp_free" -ge "$HUGEPAGES_MIN" ] || die "hugepages を ${HUGEPAGES_MIN} ページ確保できませんでした（free=${hp_free}。メモリの断片化の可能性）。"
-    fi
+    hp_nr=$(cat "$HP_NR")
+    HP_ORIG=$hp_nr
+    echo "$HP_ORIG" >"${OUT}/hugepages-orig.txt"
+    say "  一時的に nr_hugepages を ${hp_nr} → ${HP_NEW_NR} にします（終了時に ${HP_ORIG} へ戻します）。"
+    say "  ※ 万一戻らなかった場合: echo ${HP_ORIG} | sudo tee ${HP_NR}"
+    HP_CHANGED=1
+    echo "$HP_NEW_NR" >"$HP_NR" || die "nr_hugepages に書けませんでした。"
+    hp_free=$(cat "${HP_DIR}/free_hugepages")
+    say "  確保後: nr=$(cat "$HP_NR") free=${hp_free}"
+    # カーネルが一部しか確保できなかった（断片化等）場合も、減らした量で続行しない（終了時に元へ戻る）
+    [ "$hp_free" -ge "$HUGEPAGES_2M" ] ||
+        die "hugepages の空きが ${hp_free} ページしか得られませんでした（必要 ${HUGEPAGES_2M}。メモリの断片化の可能性）。減らした量では続行しません。nr_hugepages は ${HP_ORIG} に戻します。"
 fi
 phase "hugepages の確保後（試験の前）"
 
@@ -766,7 +862,7 @@ run_case() {
     # MTL がセッションをどのスケジューラ（lcore）に載せたか（MTL のログ。info 以上で出る）。ステップ1c で、
     # スケジューラの作成（sch_request）、帯域枠の加算、タスクレットの登録、lcore の取得と起動、lcore の指定、
     # 受信部・送信プログラム自身の配置の報告も残す
-    local sch_re='sch_request|succ on sch|st30_rx_create\(|st30_tx_create\(|mt_sch_add_quota|mt_sch_get_by_socket|registered into slot|sch_start|succ on (shm|manager) lcore|SCH\(|lcores: |MTL のスケジューラ|  sch [0-9]+: スレッド|^CPU: |^lcore: '
+    local sch_re='sch_request|succ on sch|st30_rx_create\(|st30_tx_create\(|mt_sch_add_quota|mt_sch_get_by_socket|registered into slot|sch_start|succ on (shm|manager) lcore|SCH\(|lcores: |MTL のスケジューラ|送信のスケジューラ|送信側の MTL のスケジューラ|  sch [0-9]+: スレッド|^CPU: |^lcore: '
     grep -E "$sch_re" "${d}/receiver.log" >"${d}/mtl-sch-receiver.txt" 2>/dev/null
     grep -E "$sch_re" "${d}/tx.log" >"${d}/mtl-sch-tx.txt" 2>/dev/null
     # MTL のセッションの統計（10 秒ごと）。fps と cpu busy（MTL 自身の負荷の指標）
@@ -1229,12 +1325,15 @@ check_channels() { # $1=P の系統数
 # 構成の自動決定（PLANS が空のとき）。CPU 0 は受信部の main lcore（EAL の初期化用。スケジューラは載らない）
 # で、受信部の受信スレッド・監視、受け側、OS 用に空けておく（受信部のスケジューラ以外のスレッドは CPU に固定
 # されない。MTL は rte_eal_init を別スレッドで呼ぶため）。受信部のスケジューラ s 個は CPU 1〜s。送信は 4 系統を
-# 帯域枠 2600 で 2 つのスケジューラに分け、残った CPU の上位 2 つで動かす。残りが 1 つだけなら CPU 0 とその
+# 帯域枠 1300 で 2 つのスケジューラに分け、残った CPU の上位 2 つで動かす。残りが 1 つだけなら CPU 0 とその
 # 1 つ（すべての CPU でビジーポーリングのスレッドが動くため、受信スレッド・監視・受け側はそれらと CPU を分け合う）。
 # 送信も分けるのは、送信側の 1 本のスケジューラが 4 系統分の sendto（ループバックでは受け取り側のカーネルの
 # 処理もこの CPU で行われる）を担って頭打ちになると、受信部の分割の効果を判定できないため。
-# 帯域枠: 1080i59.94 10bit の 1 系統は 1294 Mbps（1 ポート）。2600＝2 系統（2588）＋音声（2600/1000＝2）、
+# 受信の帯域枠: 1080i59.94 10bit の 1 系統は 1294 Mbps（1 ポート）。2600＝2 系統（2588）＋音声（2600/1000＝2）、
 # 1300＝1 系統（1294）＋音声（1）。0＝MTL の既定（31068 Mbps。4 系統とも 1 つに載る）
+# 送信の帯域枠（ステップ1d で訂正）: MTL の送信は 1080i の 1 系統を 647 Mbps と数え（st20_tx_create が高さを
+# 半分にし、st20_get_bandwidth_bps がさらに半分にする）、音声は帯域枠 ÷ 300。2600 では 4 系統（2588）＋音声（8）
+# が 1 つに収まり分かれない（ステップ1c の s1・s2 で送信が 1 スレッドだった原因）。1300＝2 系統（1294）＋音声（4）
 auto_plans() {
     local s q l t out=""
     for s in $SPLITS; do
@@ -1252,9 +1351,19 @@ auto_plans() {
             say "SPLITS の ${s} は飛ばします（CPU ${NCPU} 個では、受信部の lcore ${l} と送信の CPU を分けられない）。" >&2
             continue
         fi
-        out+="s${s}:${q}:${l}:${t}:2600 "
+        out+="s${s}:${q}:${l}:${t}:1300 "
     done
     printf '%s\n' "$out"
+}
+# T（ステップ1d）の構成。名前だけなら既定の構成に置き換える。空なら不明
+t_plan_spec() {
+    case "$1" in
+        t1) echo "t1:0:1:2,3:1300" ;;       # 受信部 1 個（lcore 1）、送信 2 個（CPU 2,3）。主
+        t2) echo "t2:2600:1-2:0,3:1300" ;;  # 受信部 2 個（lcore 1-2）、送信 2 個（CPU 0,3）。CPU が重ならない
+        t2x) echo "t2x:2600:1-2:2,3:1300" ;; # 依頼の表どおり（受信部の lcore 2 と送信の CPU 2 が重なる）
+        *:*:*:*:*) echo "$1" ;;
+        *) echo "" ;;
+    esac
 }
 # CPU の並び（例 "1-4"、"4,5"）の個数
 cpulist_count() {
@@ -1265,22 +1374,27 @@ cpulist_count() {
 # 配列の要素を「、」でつなぐ
 join_ja() { local out="" x; for x in "$@"; do out+="${out:+、}${x}"; done; printf '%s' "$out"; }
 
-declare -A SP_RES SP_NOTE SP_I1 SP_I2 SP_I3 SP_TXOK SP_NSCH SP_LC
+declare -A SP_RES SP_NOTE SP_I1 SP_I2 SP_I3 SP_TXOK SP_NSCH SP_LC SP_TXSCH SP_TXEXP SP_CPUFULL
 SP_NAMES=()
+TP_NAMES=()
 AUTO_PLANS=0
-run_split() { # $1=名前 $2=受信部の帯域枠 $3=受信部の lcore $4=送信の CPU $5=送信の帯域枠
-    local name="$1" d="${OUT}/S-$1" k s c j exp x
+# $1=名前 $2=受信部の帯域枠 $3=受信部の lcore $4=送信の CPU $5=送信の帯域枠 $6=試験（S または T。省略時 S）
+# S（ステップ1c）と T（ステップ1d）は同じ 3 点で判定する。T だけ「測定不能」（VM の CPU 不足）を区別する
+run_split() {
+    local name="$1" kind="${6:-S}" k s c j exp x
+    local d="${OUT}/${kind}-$1"
     # run_case へ渡す（bash の local は、ここから呼んだ関数にも見える。run_split を出ると元に戻る）
     local CASE_RX_QUOTA="$2" CASE_RX_LCORES="$3" CASE_TX_CPUS="$4" CASE_TX_QUOTA="$5" RUN_S="$SPLIT_RUN_S"
     local cfg lcount
     lcount=$(cpulist_count "$3")
     cfg="受信部: 帯域枠 $( [ "$2" = 0 ] && echo "MTL の既定（31068 Mbps）" || echo "$2 Mbps" )、lcore ${3}（CPU 0 は main lcore）／送信: CPU ${4}（スレッド）、帯域枠 $( [ "$5" = 0 ] && echo "MTL の既定" || echo "$5 Mbps" )"
-    SP_NAMES+=("$name"); SP_LC[$name]=$lcount
+    if [ "$kind" = T ]; then TP_NAMES+=("$name"); else SP_NAMES+=("$name"); fi
+    SP_LC[$name]=$lcount
     RX_V=(); TX_V=()
     for k in 1 2 3 4; do RX_V[$k]="${SAMPLES}/${VSDP[$k]}"; TX_V[$k]="${SAMPLES}/${VSDP[$k]}"; done
     hr
-    say "S-${name}: 映像 4 系統＋音声、${RUN_S} 秒。${cfg}"
-    run_case "S-${name}" "" "1,2,3,4"
+    say "${kind}-${name}: 映像 4 系統＋音声、${RUN_S} 秒。${cfg}"
+    run_case "${kind}-${name}" "" "1,2,3,4"
     s="${d}/summary.txt"; c="${d}/consumer.txt"; j="${d}/judge.txt"
     : >"$j"
     {
@@ -1291,8 +1405,9 @@ run_split() { # $1=名前 $2=受信部の帯域枠 $3=受信部の lcore $4=送�
     if [ "$CASE_RX_STARTED" -ne 1 ] || [ ! -s "$s" ] || [ ! -s "$c" ]; then
         SP_RES[$name]=FAIL; SP_NOTE[$name]="受信部または受け側の集計が無い（${d}。receiver.log、tx.log を参照）"
         SP_I1[$name]=-; SP_I2[$name]=-; SP_I3[$name]=-; SP_TXOK[$name]=?; SP_NSCH[$name]=99
+        SP_TXSCH[$name]=$(kv tx.sch_video_count "${d}/tx.log"); SP_TXEXP[$name]=$(kv tx.sch_expected "${d}/tx.log"); SP_CPUFULL[$name]=0
         echo "  結果: FAIL（${SP_NOTE[$name]}）" >>"${d}/split-summary.txt"
-        say "  S-${name}: FAIL（${SP_NOTE[$name]}）"
+        say "  ${kind}-${name}: FAIL（${SP_NOTE[$name]}）"
         return
     fi
 
@@ -1319,6 +1434,11 @@ run_split() { # $1=名前 $2=受信部の帯域枠 $3=受信部の lcore $4=送�
         num_ok "$tr" ">= 59.94 * 0.97" || txok=0
     done
     [ "$CASE_TX_RC" = 0 ] || txok=0
+    # 送信のスケジューラ（ステップ1d）: 映像が載った sch の種類（MTL の st20p_tx_get_sch_idx）、帯域枠からの予想、
+    # スケジューラのスレッドの本数（送信プログラムの tx.log）
+    local txsch txexp txthr
+    txsch=$(kv tx.sch_video_count "${d}/tx.log"); txexp=$(kv tx.sch_expected "${d}/tx.log")
+    txthr=$(sed -n 's/^送信側の MTL のスケジューラ: スレッド \([0-9][0-9]*\) 本.*/\1/p' "${d}/tx.log" 2>/dev/null | head -n 1)
 
     # --- 2. スケジューラが複数作られ、系統が分散している ---
     local schs=() nsch maxv minv logn a_sch sk cpus chs thr_ok=1 cpul=() sl=() i2 n2=() ids
@@ -1389,19 +1509,29 @@ run_split() { # $1=名前 $2=受信部の帯域枠 $3=受信部の lcore $4=送�
     num_ok "${CPU_CON:-x}" "< 90" || { i3=FAIL; f3+=("受け側が ${CPU_CON:-?}%"); }
 
     # --- 構成の結果 ---
-    local res note=""
+    # T（ステップ1d）では、成立しなかった構成のうち VM の CPU が尽きていたもの（全体の使用率 T_SYS_FULL_PCT% 以上、
+    # または steal T_STEAL_PCT% 以上）を「測定不能」とする。ビジーポーリングのスレッドが CPU を占有し、受信部の
+    # 受信スレッド・受け側・送信のアプリのスレッドが CPU を得られない状態では、受信部の性能を測れていないため
+    local res note="" cpufull=0 fails_txt=""
+    if [ "$kind" = T ]; then
+        num_ok "${CPU_SYS:-x}" ">= ${T_SYS_FULL_PCT}" && cpufull=1
+        num_ok "${CPU_STEAL:-x}" ">= ${T_STEAL_PCT}" && cpufull=1
+    fi
+    [ "$i1" = PASS ] || fails_txt+="1. ${f1[*]} "
+    [ "$i2" != FAIL ] || fails_txt+="2. $(join_ja "${n2[@]}") "
+    [ "$i3" = PASS ] || fails_txt+="3. $(join_ja "${f3[@]}")"
     if [ "$i1" = PASS ] && [ "$i3" = PASS ] && [ "$i2" != FAIL ]; then
         res="成立"
+    elif [ "$cpufull" -eq 1 ]; then
+        res="測定不能"
+        note="VM の CPU が足りない（全体 ${CPU_SYS:-?}%、steal ${CPU_STEAL:-?}%。4 vCPU に収まらない）。$( [ "$txok" -eq 1 ] || echo "送信も 59.94/s を出せていない。" )参考: ${fails_txt}"
     elif [ "$txok" -eq 0 ] && [ "$i1" = FAIL ]; then
         res="判定できず"; note="送信が 59.94/s を出せていない（送信側の不足のため、受信部の判定にならない）"
     else
-        res="不成立"
-        [ "$i1" = PASS ] || note+="1. ${f1[*]} "
-        [ "$i2" != FAIL ] || note+="2. $(join_ja "${n2[@]}") "
-        [ "$i3" = PASS ] || note+="3. $(join_ja "${f3[@]}")"
+        res="不成立"; note=$fails_txt
     fi
     SP_RES[$name]=$res; SP_NOTE[$name]=$note; SP_I1[$name]=$i1; SP_I2[$name]=$i2; SP_I3[$name]=$i3
-    SP_TXOK[$name]=$txok; SP_NSCH[$name]=${nsch:-99}
+    SP_TXOK[$name]=$txok; SP_NSCH[$name]=${nsch:-99}; SP_TXSCH[$name]=$txsch; SP_TXEXP[$name]=$txexp; SP_CPUFULL[$name]=$cpufull
     {
         echo "  結果: ${res}${note:+  ${note}}"
         echo "  1. レート・欠け・並び: ${i1}  $(join_ja "${rl[@]}")、音声 ${JA}"
@@ -1413,13 +1543,18 @@ run_split() { # $1=名前 $2=受信部の帯域枠 $3=受信部の lcore $4=送�
         for x in "${n3[@]}"; do echo "       注意: ${x}"; done
         echo "       参考（判定に使わない）: スケジューラのスレッドの CPU（ビジーポーリングのため負荷が低くても 100% 前後）: ${schcpu:-?}"
         echo "       参考: スケジューラの 1 周の平均時間（MTL、最後の値）: ${loops:-?}"
-        echo "       参考: 全体の CPU ${CPU_SYS:-?}%（${NCPU} CPU）、受信部 ${CPU_RX:-?}%、送信 ${CPU_TX:-?}%、steal ${CPU_STEAL:-?}%"
+        if [ "$kind" = T ]; then
+            echo "       VM の CPU（測定不能の判断に使う）: 全体 ${CPU_SYS:-?}%（${NCPU} CPU。目安 ${T_SYS_FULL_PCT}%）、steal ${CPU_STEAL:-?}%（目安 ${T_STEAL_PCT}%）、受信部 ${CPU_RX:-?}%、送信 ${CPU_TX:-?}%"
+        else
+            echo "       参考: 全体の CPU ${CPU_SYS:-?}%（${NCPU} CPU）、受信部 ${CPU_RX:-?}%、送信 ${CPU_TX:-?}%、steal ${CPU_STEAL:-?}%"
+        fi
         echo "  送信: $( [ "$txok" -eq 1 ] && echo "59.94/s を出せた" || echo "59.94/s を出せていない" )  $(join_ja "${txl[@]}")（送った枚数 ÷ ${txs:-?} 秒）、終了コード ${CASE_TX_RC}"
+        echo "       送信のスケジューラ: 映像が載った sch ${txsch:-?} 個（帯域枠からの予想 ${txexp:-なし} 個）、スレッド ${txthr:-?} 本。$(grep -oE '系統[0-9]→sch [0-9-]+／[0-9]+ Mbps' "${d}/tx.log" 2>/dev/null | tr '\n' ' ')"
         echo "       送信側の MTL の統計（10 秒ごとの fps）: $(grep -oE 'TX_VIDEO_SESSION\([0-9]+,[0-9]+:[^)]*\): fps [0-9.]+' "${d}/mtl-stat-tx.txt" 2>/dev/null | sed 's/.*fps //' | tr '\n' ' ')"
-        echo "       送信のスケジューラ: $(grep -E '^  sch [0-9]+: スレッド' "${d}/tx.log" 2>/dev/null | sed 's/^ *//' | tr '\n' ' ')"
+        echo "       送信のスケジューラのスレッド: $(grep -E '^  sch [0-9]+: スレッド' "${d}/tx.log" 2>/dev/null | sed 's/^ *//' | tr '\n' ' ')"
     } >>"${d}/split-summary.txt"
     sed -n '4,$p' "${d}/split-summary.txt" | tee -a "$j"
-    say "  S-${name}: ${res}${note:+  ${note}}"
+    say "  ${kind}-${name}: ${res}${note:+  ${note}}"
 }
 
 S_RES=未実施; S_MIN=""; S_NOTE=""
@@ -1444,6 +1579,33 @@ split_overall() {
     else
         S_RES=FAIL
         S_NOTE="$( [ "$ok_any" -eq 1 ] && echo "成立した最小の構成: ${best}。" )$( [ "$split_ran" -eq 0 ] && echo "分割した構成（2・4）を試していない。" )$( [ "$i2_bad" -eq 1 ] && echo "分割した構成でスケジューラが分散していない。" )$( [ "$ok_any" -eq 0 ] && echo "成立した構成が無い。" )"
+    fi
+}
+
+T_RES=未実施; T_NOTE=""; T_TXSPLIT=未実施; T_TXNOTE=""
+# T 全体の判定（ステップ1d）。最初の構成（既定 t1）で判定し、2 つ目以降は参考。
+# あわせて、送信が 2 つのスケジューラに分かれたか（作業A の修正の確認）を全構成で見る
+t_overall() {
+    local n main bad=()
+    main="${TP_NAMES[0]:-}"
+    if [ -z "$main" ]; then T_RES=未実施; return; fi
+    case "${SP_RES[$main]:-}" in
+        成立) T_RES=PASS ;;
+        判定できず) T_RES=判定できず ;;
+        測定不能) T_RES=測定不能 ;;
+        *) T_RES=FAIL ;;
+    esac
+    T_NOTE="主の構成 ${main}: ${SP_RES[$main]:-?}${SP_NOTE[$main]:+（${SP_NOTE[$main]}）}"
+    T_TXSPLIT=PASS
+    for n in "${TP_NAMES[@]}"; do
+        if [ "${SP_TXSCH[$n]:-}" != 2 ]; then
+            T_TXSPLIT=FAIL; bad+=("${n} は ${SP_TXSCH[$n]:-?} 個（予想 ${SP_TXEXP[$n]:-なし} 個）")
+        fi
+    done
+    if [ "$T_TXSPLIT" = PASS ]; then
+        T_TXNOTE="全構成で送信の映像 4 系統が 2 つのスケジューラに分かれた（帯域枠 1300、1080i の送信は 1 系統 647 Mbps）"
+    else
+        T_TXNOTE="送信が 2 つに分かれていない構成がある: $(join_ja "${bad[@]}")（tx.log の「送信のスケジューラ」の行）"
     fi
 }
 
@@ -1492,9 +1654,40 @@ for sc in $SCENARIOS; do
                     say "S: 構成「${pl}」の形式が不正なため飛ばします（名前:受信部の帯域枠:受信部の lcore:送信の CPU:送信の帯域枠）。"
                     continue
                 fi
-                run_split "$p_name" "$p_rq" "$p_rl" "$p_tc" "$p_tq"
+                run_split "$p_name" "$p_rq" "$p_rl" "$p_tc" "$p_tq" S
             done
             split_overall
+            ;;
+        T)
+            hr
+            if [ "$NCPU" -lt 4 ]; then
+                say "T: CPU が ${NCPU} 個のため実行しません（t1・t2 は CPU 0〜3 を使う）。"
+                T_RES=実施できず; T_NOTE="CPU ${NCPU} 個（4 個必要）"
+            else
+                [ "$NCPU" -gt 4 ] &&
+                    say "注意: CPU が ${NCPU} 個あります。T は CPU 0〜3 を指定しますが、受信部のスケジューラ以外のスレッドは他の CPU でも動くため、4 vCPU の結果とは言えません。"
+                T_LIST=""; AUTO_PLANS=1
+                for pl in $T_PLANS; do
+                    sp=$(t_plan_spec "$pl")
+                    if [ -z "$sp" ]; then
+                        say "T: 構成「${pl}」は不明なため飛ばします（t1・t2・t2x か、名前:受信部の帯域枠:受信部の lcore:送信の CPU:送信の帯域枠）。"
+                        continue
+                    fi
+                    [ "$sp" = "$pl" ] && AUTO_PLANS=0   # 直接指定した構成があれば、スケジューラの数と lcore の数の一致は求めない
+                    T_LIST+="${sp} "
+                done
+                say "T: 試す構成（名前:受信部の帯域枠:受信部の lcore:送信の CPU:送信の帯域枠）: ${T_LIST:-なし}（最初の構成で判定し、他は参考）"
+                for pl in $T_LIST; do
+                    IFS=: read -r p_name p_rq p_rl p_tc p_tq <<<"$pl"
+                    if [ -z "${p_name:-}" ] || [ -z "${p_rl:-}" ] || [ -z "${p_tc:-}" ] ||
+                        ! [[ "${p_rq:-x}" =~ ^[0-9]+$ ]] || ! [[ "${p_tq:-x}" =~ ^[0-9]+$ ]]; then
+                        say "T: 構成「${pl}」の形式が不正なため飛ばします。"
+                        continue
+                    fi
+                    run_split "$p_name" "$p_rq" "$p_rl" "$p_tc" "$p_tq" T
+                done
+                t_overall
+            fi
             ;;
         *) say "不明な試験 ${sc} は飛ばします。" ;;
     esac
@@ -1572,6 +1765,25 @@ for sc in $SCENARIOS; do case "$sc" in P|F|B) HAS_1B=1 ;; esac; done
     say "  構成ごと: $(for n in "${SP_NAMES[@]}"; do printf '%s=%s（1:%s 2:%s 3:%s 送信:%s） ' "$n" "${SP_RES[$n]}" "${SP_I1[$n]}" "${SP_I2[$n]}" "${SP_I3[$n]}" "$( [ "${SP_TXOK[$n]}" = 1 ] && echo OK || echo 不足 )"; done)"
     say "各構成の詳細: ${OUT}/S-*/judge.txt、split-summary.txt、receiver.log、mtl-sch-receiver.txt、mtl-stat-receiver.txt、udp.txt、cpu-threads.txt、tx.log、mtl-sch-tx.txt"
   fi
+  if [ ${#TP_NAMES[@]} -gt 0 ] || [ "$T_RES" != 未実施 ]; then
+    hr
+    say " ステップ1d: 送信を 2 スケジューラに分けて、映像 4 系統＋音声を 59.940/s で受ける（各 ${SPLIT_RUN_S} 秒、4 vCPU）"
+    hr
+    say "見る 3 点はステップ1c と同じ: 1. 4 系統とも 59.940/s（±2%、欠け 1% 以下、並びの乱れなし） 2. スケジューラの分散"
+    say "  （受信部の帯域枠が MTL の既定の構成は対象外） 3. 飽和なし（MTL の cpu busy ≤ ${MTL_BUSY_LIMIT}、ソケットの drops・RcvbufErrors 0、"
+    say "  スケジューラ以外のスレッドと受け側が 90% 未満。スケジューラのスレッドの CPU 使用率は判定に使わない）"
+    say "  送信が 59.94/s 未満なら「判定できず」、成立せず VM の CPU が尽きていれば（全体 ${T_SYS_FULL_PCT}% 以上か steal ${T_STEAL_PCT}% 以上）「測定不能」"
+    for n in ${TP_NAMES[@]+"${TP_NAMES[@]}"}; do
+        say ""
+        cat "${OUT}/T-${n}/split-summary.txt" 2>/dev/null
+    done
+    say ""
+    say "T の判定: ${T_RES}  ${T_NOTE}"
+    say "作業A（送信が 2 つのスケジューラに分かれる）: ${T_TXSPLIT}  ${T_TXNOTE}"
+    [ ${#TP_NAMES[@]} -gt 0 ] &&
+        say "  構成ごと: $(for n in "${TP_NAMES[@]}"; do printf '%s=%s（1:%s 2:%s 3:%s 送信:%s、送信の sch %s 個） ' "$n" "${SP_RES[$n]}" "${SP_I1[$n]}" "${SP_I2[$n]}" "${SP_I3[$n]}" "$( [ "${SP_TXOK[$n]}" = 1 ] && echo OK || echo 不足 )" "${SP_TXSCH[$n]:-?}"; done)"
+    say "各構成の詳細: ${OUT}/T-*/judge.txt、split-summary.txt、receiver.log、tx.log、mtl-sch-tx.txt、mtl-stat-*.txt、udp.txt、cpu.txt、cpu-threads.txt"
+  fi
     hr
     say " hugepages と通常のメモリ（段階ごと。${OUT}/memory.csv を 1 秒ごとに記録）"
     hr
@@ -1581,7 +1793,7 @@ for sc in $SCENARIOS; do case "$sc" in P|F|B) HAS_1B=1 ;; esac; done
 say "保存先: ${OUT}"
 
 FAILS=0
-for x in "${RESULT[U]}" "$C1" "$F_C2" "$F_C3" "$F_C4" "$B_C5" "$C6" "$S_RES"; do
-    case "$x" in FAIL|観測できず|判定できず) FAILS=$((FAILS + 1)) ;; esac
+for x in "${RESULT[U]}" "$C1" "$F_C2" "$F_C3" "$F_C4" "$B_C5" "$C6" "$S_RES" "$T_RES" "$T_TXSPLIT"; do
+    case "$x" in FAIL|観測できず|判定できず|測定不能|実施できず) FAILS=$((FAILS + 1)) ;; esac
 done
 [ "$FAILS" -eq 0 ] && exit 0 || exit 1

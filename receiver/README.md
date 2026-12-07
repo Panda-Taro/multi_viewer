@@ -1,10 +1,11 @@
-# receiver ― ST 2110 受信部（ステップ1a・1b・1c）
+# receiver ― ST 2110 受信部（ステップ1a〜1d）
 
 映像 4 系統（ST 2110-20、系統 1〜4）と音声 1 系統（ST 2110-30）を、ST 2022-7 の A 系／B 系で受信する単体プロセス `mv-receiver` です。MTL のパイプライン API（`st20p`／`st30p`）を直接使います（要件定義書 付録B）。
 
 - **ステップ1a**: 受信の中核（SDP の解釈、受信、ST 2022-7、受信状態、統計）
 - **ステップ1b**: 4 系統化、**合成部への受け渡し（共有メモリ）**、**状態と統計の公開（JSON）**、検証用の受け側 `mv-ipc-consumer`
 - **ステップ1c**: **MTL のスケジューラの分割**（`data-quota-mbs-per-sch`）、lcore の明示、どのスケジューラにどの系統が載りどの CPU で動くかのログ（付録B「早期に決めるべき事項」7）
+- **ステップ1d**: 合成部への試験入力 `shm-feeder`（検証専用。受信部の代わりに共有メモリへ 59.94Hz で書く）。受信部（`src/`）は変更なし
 
 合成・エンコード（ステップ2）、NMOS（ステップ4）、REST API・WebGUI・設定ストア（ステップ4・5）、systemd ユニット（ステップ7）は後続のステップで実装します。
 
@@ -22,6 +23,8 @@
 | `tools/mv-ipc-consumer.c` | `mv-ipc-consumer`（共有メモリを合成部と同じ読み方で読む検証用の受け側。MTL 不要） |
 | `tests/test_sdp.c` | SDP の単体試験（MTL 不要） |
 | `tests/test_ipc.c` | 共有メモリの単体試験（seqlock、epoch、状態、2 スレッドでの読み書き。MTL 不要） |
+| `tests/shm-feeder.c` | `shm-feeder`（合成部への試験入力。検証専用で、製品・systemd のユニットには含めない。MTL 不要。ステップ1d） |
+| `tests/run-shm-feeder-test.sh` | `shm-feeder` の単体試験（`mv-ipc-consumer` で読んで確かめる） |
 | `tests/samples/` | 試験用 SDP。一覧は同ディレクトリの README |
 
 ## ビルド
@@ -29,6 +32,7 @@
 ```bash
 make -C receiver test                    # SDP と共有メモリの単体試験（MTL 不要）
 make -C receiver sdp-check consumer      # mv-sdp-check、mv-ipc-consumer（MTL 不要）
+make -C receiver feeder                  # shm-feeder（検証専用。MTL 不要）
 make -C receiver receiver \
      PKG_CONFIG_PATH=... RPATH_FLAGS=... # mv-receiver（pkg-config mtl を使う）
 ```
@@ -78,7 +82,7 @@ MTL は受信セッションを「スケジューラ」に載せます。スケ�
 | `--data-quota-mbs-per-sch MBPS`／`data-quota-mbs-per-sch = MBPS`（`data_quota_mbs_per_sch` も可） | 0（MTL の既定） | スケジューラ 1 つあたりの帯域枠。**0 なら MTL の既定のまま（既定の動作は 1b と同じ）**。MTL の既定は 1080p59.94 10bit の帯域 × 12 ＝ 31,068 Mbps で、映像 4 系統と音声は 1 つのスケジューラに載る |
 | `--lcores LIST`／`lcores = LIST` | 空（MTL に任せる） | MTL に渡す lcore（例 `1-2`）。MTL は EAL に `-l 0,<LIST>` と `--remap-lcore-ids` を渡す。CPU 0 は DPDK の main lcore で、スケジューラは LIST の CPU を小さい順に使う。**LIST に 0 を含めないこと** |
 
-帯域枠の目安（1080i59.94 10bit。1 系統の枠は帯域 × ポート数 ＝ 1,294 Mbps × ポート数。音声の枠は「帯域枠 ÷ 1000」）:
+帯域枠の目安（受信。1080i59.94 10bit。1 系統の枠は帯域 × ポート数 ＝ 1,294 Mbps × ポート数。音声の枠は「帯域枠 ÷ 1000」）:
 
 | 分け方 | 1 ポート（kernel socket、VM の検証） | 2 ポート（ST 2022-7、本番） |
 |---|---|---|
@@ -87,6 +91,7 @@ MTL は受信セッションを「スケジューラ」に載せます。スケ�
 
 - スケジューラの数だけ lcore（CPU）が要ります。`--lcores` を指定するなら、スケジューラの数以上の CPU を並べてください（足りないとセッションの作成に失敗します）
 - 4 系統を 3 つのスケジューラに均等に分けることはできません（同じ帯域の系統が先頭から詰められるため）
+- **送信（MTL の `st20_tx_create`）では 1080i の 1 系統を 647 Mbps と数えます**（高さを半分にしてから `st20_get_bandwidth_bps` を呼び、関数の中でもう一度半分になる。受信の半分）。送信の音声は「帯域枠 ÷ 300」です。検証用の送信プログラムで 4 系統を 2 つに分けるには 1300 を指定します（2600 では 1 つに収まる。ステップ1c の送信が 1 本だった原因。[SETUP.md](../SETUP.md) の「ステップ1d」）。MTL の上流の食い違いで、送信が外部の機器である本番の受信部には関係しません
 - **`--lcores` は、その計算機で lcore を使う MTL のプロセスが受信部だけのときに指定してください。** MTL はプロセス間の lcore の使用中を、DPDK が振り直した lcore の番号で共有メモリに記録します。2 つのプロセスがそれぞれ lcore を指定すると、番号が同じでも CPU が違う（または逆）ことが起き、正しく避けられません。VM の検証では、送信プログラムを `--cpus`（lcore を使わずスレッドで動かす）にしています
 - **CPU に固定されるのは MTL のスケジューラのスレッドだけです。** DPDK の `rte_eal_init` は呼んだスレッドを main lcore に固定しますが、MTL はそれを別スレッドで呼んで待つため（`lib/src/dev/mt_dev.c` の `dev_eal_init_thread`）、受信部の main スレッドと、その後に作る映像・音声の受信スレッド（共有メモリへの書き込み）・監視は、起動時の CPU の範囲（既定はすべての CPU）で動きます。スケジューラの CPU に載ることもありえます（ログの「CPU: mtl_init の後の受信部の main スレッド」と summary の `mtl.affinity_after_init`）。本番での CPU の割り振りはステップ2で決めます
 
@@ -207,6 +212,33 @@ if (seq && mv_ipc_video_read(h, seq, &meta, &px) == 0) {
 ```bash
 mv-ipc-consumer --prefix multiviewer --channels 1,2,3,4 --duration 30 --summary consumer.txt --events events.txt
 ```
+
+## shm-feeder（合成部への試験入力、検証専用。ステップ1d）
+
+受信部の代わりに、受け渡しの共有メモリへ試験用のフィールドと音声を 59.94Hz で書きます。MTL もネットワークも使いません。ステップ2 の合成部・符号化を、送信プログラムと受信部のスケジューラ（ビジーポーリングで CPU を 1 つずつ占有する）なしで動かすためのものです（要件定義書 付録F-10 の ②）。**製品・systemd のユニットには含めません。**
+
+**取り決めは受信部と同じものを使います。** `src/mv_ipc.h` を読み込み、`src/mv_ipc.c` の書き手の関数（`mv_ipc_video_create`、`mv_ipc_video_begin`／`commit`、`mv_ipc_audio_publish`、`mv_ipc_*_set_state`、`mv_ipc_set_sig`、`mv_ipc_heartbeat`、`mv_ipc_mark_stopped`）で書きます。名前・スロット 4 つ・見出し・seqlock・epoch・heartbeat・状態の値を、このファイルで定義し直していません。
+
+| 項目 | 内容 |
+|---|---|
+| 共有メモリ | 受信部と同じく 5 つすべてを作る。`--channels` に無い系統は「無効」（`--off-state unconfigured` で「未設定」） |
+| 映像 | 1080i59.94 の 1 フィールド: 1920×540、4:2:2 10bit の pgroup（`MV_IPC_PIX_RFC4175_BE`）、linesize 4,800、2,592,000 バイト、`rate` 60000/1001。BPM／GPM のパケット構造は再現しない |
+| 時刻 | `CLOCK_MONOTONIC` の絶対時刻で待つ。k 番目のフィールドの時刻は k × 1001/60000 秒を整数（ns）で計算する（60000 フィールド＝1001 秒ちょうどで区切る。丸めが累積しない）。`arrival_mono_ns` は複写の直前の時刻（受信部の「MTL から受け取った時刻」に当たる） |
+| 並び | `rtp_timestamp` は k × 1501.5 の切り捨て（1501／1502 が交互）。`second_field` は k が奇数なら第2 |
+| 画素 | 系統ごとの色（1 赤系、2 緑系、3 青系、4 灰）で埋めた 1 フィールドを毎回複写し、各ラインの先頭 12 バイトに送信プログラムと同じ印（"MVTX"、通し番号 k（BE32）、ライン番号（BE16）、第2なら 1、系統番号）。白い縦棒（32 画素）が 1 フィールドに 8 画素ずつ動く（`--bar off` で無し） |
+| 音声 | 48kHz・2ch、10ms（480 サンプル）ごと。ch1 1 kHz −6.02 dBFS、ch2 2 kHz −12.04 dBFS。L24 を左詰めの S32 にした値（受信部が書く形と同じ）。480 サンプルは両方の周期の整数倍なので、1 ブロックを一度だけ作って複写する |
+| 状態 | 書いている系統は「有効」・受信状態「受信中」。heartbeat は 100ms ごと |
+| 停止 | `--stop CH@SEC`（CH は 1〜4、`a`＝音声）で書き込みだけを止める（heartbeat と「有効」はそのまま）。止めてから `--nosig-ms`（既定 1000）で受信状態を「信号なし」にする。`--resume CH@SEC` で再開（時刻・rtp・第1／第2 は時計どおりに進んだものとして続ける） |
+| 遅れ | 2 フィールドを超えて遅れたら、今の時刻のフィールドへ飛ぶ（飛ばした数を記録。受け側では `rtp_skipped_fields` と `tag_counter_gaps` に出る） |
+| 安全 | 同じ名前の共有メモリを、動いている別のプロセス（受信部や別の shm-feeder）が書いていれば、何もせずに終わる（終了コード 3） |
+
+```bash
+shm-feeder --prefix multiviewer --duration 0                    # 映像 4 系統＋音声を Ctrl-C まで
+shm-feeder --prefix mv-test --channels 1,2 --audio off          # 系統 1・2 だけ（3・4 は「無効」）
+shm-feeder --prefix mv-test --stop 2@10 --resume 2@20           # 系統2 を 10 秒で止め、20 秒で再開
+```
+
+集計（`--summary`）に `feeder.ticks`、`feeder.skipped_ticks`、`feeder.wake_late_ms_max`、`feeder.work_ms_avg`／`max`（1 周期の複写と印の時間）、`feeder.cpu_pct`（1 CPU＝100%）、`feeder.chN.fields`／`rate_fps`／`stopped_at_s`／`nosig_at_s`、`feeder.audio.*` を出します。単体試験は `sudo bash receiver/tests/run-shm-feeder-test.sh`（[SETUP.md](../SETUP.md) の「ステップ1d」）。
 
 ## 要件との対応
 

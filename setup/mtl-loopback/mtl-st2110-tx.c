@@ -1,5 +1,5 @@
 /*
- * mtl-st2110-tx.c ― SDP どおりに ST2110-20／-30 を送る試験用の送信プログラム（ステップ1a・1b・1c）
+ * mtl-st2110-tx.c ― SDP どおりに ST2110-20／-30 を送る試験用の送信プログラム（ステップ1a〜1d）
  *
  * ステップ0 追補4 の試験台（mtl-interlace-loopback.c）は送受信を 1 プロセスで行っていた。
  * ステップ1a では受信を受信部（receiver/ の mv-receiver）に置き換えるため、送信だけを
@@ -37,8 +37,15 @@
  *   （ステップ1c）。MTL のプロセス間の lcore 管理は、DPDK が振り直した lcore 番号で使用中を
  *   記録するため、2 つのプロセスがそれぞれ lcore を指定すると正しく避けられない。スレッドで
  *   動かせば lcore を使わないので、その管理に載らない（receiver/src/mv_rx.h の lcores の説明）。
- *   --data-quota-mbs-per-sch は MTL のスケジューラ 1 つあたりの帯域枠（受信部と同じ。送信の
- *   映像は 1 系統 1294 Mbps × ポート数）。
+ *   --data-quota-mbs-per-sch は MTL のスケジューラ 1 つあたりの帯域枠（受信部と同じ指定）。
+ *   ただし送信の映像の 1 系統あたりの帯域は、受信と同じではない（ステップ1d で確認）。MTL の
+ *   st20_tx_create は interlace のとき高さを半分にしてから st20_get_bandwidth_bps を呼び、
+ *   st20_get_bandwidth_bps も interlace なら半分にするため、1080i59.94 10bit は 1 系統
+ *   647 Mbps × ポート数になる（受信の st20_rx_create_with_mask は高さをそのまま渡すので 1294）。
+ *   送信の音声は 帯域枠 ÷ 300（tx_audio_sessions_max_per_sch の既定）。したがって 4 系統を
+ *   2 つのスケジューラに分けるには帯域枠 1300（647×2＋音声 4＝1298）を指定する。2600 では
+ *   4 系統（2588）＋音声（8）＝2596 が 1 つに収まり、分かれない（ステップ1c の s1・s2 の送信）。
+ *   この食い違いは MTL の上流のもの。本ツールは MTL を変更せず、計算をそのまま表示する。
  *
  * 終了コード: 0=正常 / 1=引数の誤り / 2=SDP を拒否 / 3=安全確認・MTL の失敗
  */
@@ -66,6 +73,9 @@
 #define TX_LEG_MAX 2
 #define TX_VIDEO_MAX 4
 #define TX_FB_MAX 8
+/* 送信の音声の帯域枠の割り算（MTL の tx_audio_sessions_max_per_sch の既定。st30_tx_create は
+ * 「帯域枠 ÷ これ」を音声 1 セッションの枠にする。本ツールは mtl_init_params で変えない） */
+#define TX_MTL_AUDIO_PER_SCH 300
 
 struct tx_cfg {
   int n_video;
@@ -114,6 +124,9 @@ struct tx_video {
   void* fb_seen[TX_FB_MAX];
   int n_fb_seen;
   char name[32];
+  /* MTL のスケジューラ（ステップ1d）。quota_mbs は st20_tx_create と同じ計算で求めた帯域 */
+  uint32_t quota_mbs;
+  int sch;
 };
 
 struct tx_ctx {
@@ -519,16 +532,68 @@ static int video_open(struct tx_ctx* c, struct tx_video* v) {
     fprintf(stderr, "映像のレートを MTL の fps に対応付けられません\n");
     return -1;
   }
+  /* MTL がこのセッションをスケジューラに載せるときの帯域（lib/src/st2110/st_tx_video_session.c の
+   * st20_tx_create と同じ計算）。interlace では高さを半分にしてから st20_get_bandwidth_bps に渡し、
+   * st20_get_bandwidth_bps の中でもう一度半分になる。ポート数を掛ける */
+  {
+    uint64_t bps = 0;
+    const int h = o.interlaced ? (int)(o.height >> 1) : (int)o.height;
+    if (st20_get_bandwidth_bps((int)o.width, h, o.transport_fmt, o.fps, o.interlaced, &bps) == 0)
+      v->quota_mbs = (uint32_t)(bps / (1000 * 1000)) * (uint32_t)o.port.num_port;
+  }
   v->h = st20p_tx_create(c->mt, &o);
   if (!v->h) {
     fprintf(stderr, "映像 系統%d: st20p_tx_create に失敗しました\n", v->ch);
     return -1;
   }
-  printf("映像 系統%d の送信: %ux%u%s fps=%d packing=%s 1 枚 %zu バイト、MTL のスケジューラ sch %d\n", v->ch,
-         f->width, f->height, f->interlace ? " interlace" : "", (int)o.fps,
-         o.transport_packing == ST20_PACKING_GPM ? "GPM" : "BPM", st20p_tx_frame_size(v->h),
-         st20p_tx_get_sch_idx(v->h));
+  v->sch = st20p_tx_get_sch_idx(v->h);
+  printf("映像 系統%d の送信: %ux%u%s fps=%d packing=%s 1 枚 %zu バイト、MTL のスケジューラ sch %d"
+         "（このセッションの帯域 %u Mbps。st20_tx_create の計算）\n",
+         v->ch, f->width, f->height, f->interlace ? " interlace" : "", (int)o.fps,
+         o.transport_packing == ST20_PACKING_GPM ? "GPM" : "BPM", st20p_tx_frame_size(v->h), v->sch,
+         v->quota_mbs);
   return 0;
+}
+
+/* 送信のスケジューラの数の予想（ステップ1d）。MTL の mt_sch_get_by_socket と同じく、作成した順に
+ * 「合計＋帯域 ≦ 帯域枠（または空のスケジューラ）」の最初のものに載せる。映像のあとに音声（帯域枠 ÷ 300）。
+ * 帯域枠が 0（MTL の既定）のときは予想しない。実際の数（映像が載った sch の種類）と並べて出す */
+static void report_tx_plan(const struct tx_ctx* c) {
+  const uint32_t limit = c->cfg.quota_mbs;
+  int actual_n = 0, actual[TX_VIDEO_MAX];
+  for (int k = 0; k < c->n_v; k++) {
+    const struct tx_video* v = &c->v[k];
+    if (!v->h || v->sch < 0) continue;
+    bool seen = false;
+    for (int i = 0; i < actual_n; i++)
+      if (actual[i] == v->sch) seen = true;
+    if (!seen) actual[actual_n++] = v->sch;
+  }
+  printf("送信のスケジューラ（映像）: 実際 %d 個（", actual_n);
+  for (int k = 0; k < c->n_v; k++)
+    printf("%s系統%d→sch %d／%u Mbps", k ? "、" : "", c->v[k].ch, c->v[k].sch, c->v[k].quota_mbs);
+  printf("）\n");
+  if (!limit) {
+    printf("送信のスケジューラの予想: 帯域枠が MTL の既定のため予想しない\n");
+    printf("tx.sch_video_count=%d\ntx.sch_expected=\n", actual_n);
+    return;
+  }
+  uint32_t tot[TX_VIDEO_MAX + 1];
+  int n = 0;
+  uint32_t q[TX_VIDEO_MAX + 1];
+  int nq = 0;
+  for (int k = 0; k < c->n_v; k++)
+    if (c->v[k].h) q[nq++] = c->v[k].quota_mbs;
+  if (c->ah) q[nq++] = limit / TX_MTL_AUDIO_PER_SCH;
+  for (int i = 0; i < nq; i++) {
+    int s = 0;
+    while (s < n && !(tot[s] == 0 || tot[s] + q[i] <= limit)) s++;
+    if (s == n) tot[n++] = 0;
+    tot[s] += q[i];
+  }
+  printf("送信のスケジューラの予想: %d 個（帯域枠 %u Mbps。映像の帯域は上の値、音声は %u Mbps）\n", n, limit,
+         c->ah ? limit / TX_MTL_AUDIO_PER_SCH : 0);
+  printf("tx.sch_video_count=%d\ntx.sch_expected=%d\n", actual_n, n);
 }
 
 /* 送信側の MTL のスケジューラのスレッドと CPU（受信部と同じ形式。ステップ1c） */
@@ -773,6 +838,7 @@ int main(int argc, char** argv) {
   for (int k = 0; k < c.n_v; k++)
     if (c.v[k].s.on && video_open(&c, &c.v[k]) < 0) goto out;
   if (c.a.on && audio_open(&c) < 0) goto out;
+  report_tx_plan(&c);
   for (int k = 0; k < c.n_v; k++) {
     if (!c.v[k].s.on) continue;
     if (pthread_create(&c.v[k].thr, NULL, video_thread, &c.v[k]) != 0) goto out;
