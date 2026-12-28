@@ -694,7 +694,7 @@ sudo HP_PROFILE=vm SCENARIOS="F B" FAULT_N=2 bash setup/mtl-loopback/run-receive
 | ファイル | 内容 |
 |---|---|
 | `report.txt` | 判定のまとめと性能の記録（画面に表示されたもの） |
-| `test_sdp.txt`、`test_ipc.txt` | 単体試験の結果 |
+| `test_sdp.txt`、`test_admit.txt`、`test_ipc.txt` | 単体試験の結果 |
 | `check-sdp-4ch.txt` | 4 系統＋音声の SDP の解釈と系統の一覧 |
 | `P1/`、`P2/`、`P4/`、`F/`、`B/` | 各試験の `receiver.log`・`tx.log`・`consumer.log`・`consumer-events.txt`・`summary.txt`・`consumer.txt`・`status.json`（最後）・`status-running.json`・`stats.jsonl`・`fields.csv`・`consumer-fields.csv`・`cpu.txt`・`cpu-threads.txt`・`mtl-sch-receiver.txt`・`mtl-sch-tx.txt`・`stall-analysis.txt`・`timeline.txt`・`judge.txt`・`command-*.txt`（F は `status-after-stop.json`、P の最大の段は `channels.txt`）。状態 JSON の写しは、受信部が書いた時刻（mtime）を保ったまま写します |
 | `preflight-*.txt`、`env.txt`、`build.log` | 安全確認の結果、実行環境、ビルドのログ |
@@ -1015,6 +1015,94 @@ bash setup/mtl-loopback/test-hugepages.sh        # 判定そのものの試験�
 ```bash
 sudo rm -rf /opt/multiviewer-verify/logs/receiver-1d-* /opt/multiviewer-verify/logs/shm-feeder-* /opt/multiviewer-verify/receiver-1d
 ls /dev/shm | grep '^mv-verify-\|^mv-feeder-test-'   # 何も出なければ共有メモリは残っていない
+```
+
+## ステップ1e：1080/59.94p と、受信中の切り替え・拒否
+
+### 目的
+
+受信部を要件定義書 v6.1 に合わせた変更を確かめます。動作の説明は [receiver/README.md](receiver/README.md) の「素材の設定と、拒否したときの動作」を参照してください。
+
+| 確認 | 内容 | 関係する要件 | 実施する場所 |
+|---|---|---|---|
+| 単体試験 | 受け付けるフォーマット、重複と本数の判定、拒否したときの扱い、「Leave」の表示名 | `IF-VID-01`、`IF-VID-02`、`FR-SRC-16`、`FR-SRC-17`、`FR-CMP-11` | VM（MTL 不要） |
+| u1・u2 | 1080/59.94p を 1 系統、2 系統で受信できる | `IF-VID-01`、`IF-VID-05` | VM |
+| u3 | 受信中に素材を切り替えられ、他の系統が欠けない。所要時間の記録 | `FR-SRC-18` | VM |
+| u4 | 重複・3 本目の 59.94p・対応範囲外の SDP を拒否し、元の受信（または Leave と元の割り当て）を保つ | `FR-SRC-16`、`FR-SRC-17`、`FR-VID-03` | VM |
+| — | 59.94p 2 系統＋59.94i 2 系統の同時受信（ST 2022-7 の両系） | `AC-VID-11` | **実機のみ**（4 vCPU に収まらない） |
+
+### 単体試験
+
+MTL も hugepages も root も要りません。
+
+```bash
+make -C receiver test       # test_sdp、test_admit、test_ipc。それぞれの最後の行が「0 件 NG」であること
+```
+
+生成物は `receiver/build/`（Git の管理外）です。
+
+### VM での確認（試験 U、ループバック）
+
+#### 方式
+
+- 検証スクリプトに試験 **U** を加えました（`SCENARIOS=U`）。安全上の配慮と前提条件はステップ1b と同じで、加えて **CPU 4 個と `python3`** が要ります（無ければ「実施できず」と表示します。足りないものを導入はしません）
+- 構成はステップ1d の t1 と同じ形です。受信部のスケジューラは 1 個（lcore 1、帯域枠は MTL の既定）、送信は CPU 2,3
+- 切り替えと拒否は、受信部の検証用オプション `--switch-at`・`--enable-at` で、決めた時刻（受信開始からの秒）に行います
+
+| 試験 | 送信 | 受信部 | 操作 |
+|---|---|---|---|
+| u1 | 59.94p 1 本＋音声 | 系統1＝59.94p | なし |
+| u2 | 59.94p 2 本＋音声 | 系統1・2＝59.94p | なし |
+| u3 | 59.94i 3 本＋音声 | 系統1・2＝59.94i | 系統1 の素材を 10・15・20 秒に切り替える（送信側の系統 1→3→1→3） |
+| u4 | 59.94p 1 本、59.94i 1 本＋音声 | 系統1・2＝59.94p（系統2 は送信なし）、系統3＝59.94i、系統4＝Leave（59.94p を割り当て済み） | 系統3 と系統4 に、重複（10・16 秒）、3 本目の 59.94p（12・17.5 秒）、対応範囲外（14・19 秒）を設定する。最後に系統4 を有効に戻す（20.5 秒。系統1 と重複）。**7 件すべてが拒否される** |
+
+#### 実行する
+
+```bash
+cd ~/multi_viewer-dev                                                    # 方法B で転送した場所（GitHub から取得した場合は cd ~/multi_viewer && git pull）
+sudo HP_PROFILE=vm PREFLIGHT_ONLY=1 bash setup/mtl-loopback/run-receiver-1b-loopback.sh  # ビルド・単体試験・安全確認だけ
+sudo HP_PROFILE=vm SCENARIOS=U bash setup/mtl-loopback/run-receiver-1b-loopback.sh       # 試験 U（4 つの試験で 3〜4 分ほど）
+```
+
+| 変数 | 既定値 | 意味 |
+|---|---|---|
+| `U_CASES` | `u1 u2 u3 u4` | 行う試験。例 `U_CASES="u4"` |
+| `U_RUN_S` | 30 | 各試験で送信する秒数（28 以上） |
+| `HUGEPAGES_2M`／`HP_PROFILE` | 1024／`real` | 必要な 2MiB ページの空きと、[hugepages の条件](#hugepages-の条件)（検証用 VM では `vm`） |
+
+#### 結果を読む
+
+画面の最後（`report.txt`）に、試験ごとの結果が出ます。根拠は `U-u1/`〜`U-u4/` の `judge.txt` です。
+
+| 試験 | PASS の条件 |
+|---|---|
+| 共通 | 受信している系統が 59.94/s（±2%）、並びの乱れ 0、音声がステップ1b と同じ基準。**欠けと抜けが 0**（送信の始まりと終わりの 0.5 秒は数えない。ステップ1b〜1d の「1% 以下」より厳しい） |
+| u1・u2 | 1 枚が 1,080 ライン、5,184,000 バイト |
+| u3 | 系統1 の画素に書かれた系統番号が 1→3→1→3 の順に変わり、それぞれの区間で欠けが 0。系統2 は最初から最後まで欠けが 0 で、セッションを作り直していない |
+| u4 | 7 件の拒否が、種類・理由・時刻・素材とともに状態 JSON の `last_rejection` に残る。系統3 は受信を続け（欠け 0、セッションを作り直していない）、系統4 は `disabled`（Leave）のまま、元の割り当て（`sdp.file`）を保つ |
+
+| 結果 | 意味 |
+|---|---|
+| 判定できず | 送信が 59.94/s を出せず、条件を満たせなかった（送信側の不足） |
+| 測定不能 | VM の CPU が尽きて（全体 97% 以上、または steal 2% 以上）、条件を満たせなかった |
+| 観測できず | 切り替えや拒否の時刻が、送信の時間に収まらなかった |
+
+u3 の「指示から最初の 1 枚まで」の時間は、目標の 1 秒（`FR-SRC-18`）と比べて表示します。**目標を超えても FAIL にはしません**（VM の値であり、画面に出るまでの時間でもないため）。
+
+終了コードは、0＝単体試験と U がすべて PASS、1＝FAIL・判定できず・測定不能・観測できず・実施できず、3＝準備の失敗・安全確認・`NFR-DEP-12` で中止 です。
+
+#### 報告する
+
+```bash
+sudo tar -czf ~/receiver-1e-logs.tar.gz -C /opt/multiviewer-verify/logs "$(sudo ls -t /opt/multiviewer-verify/logs | grep '^receiver-1e-' | head -n1)"
+sudo chown "$USER" ~/receiver-1e-logs.tar.gz
+```
+
+#### 後片付け（ステップ1e の VM 確認の分）
+
+```bash
+sudo rm -rf /opt/multiviewer-verify/logs/receiver-1e-*
+ls /dev/shm | grep '^mv-verify-'   # 何も出なければ共有メモリは残っていない
 ```
 
 

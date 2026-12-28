@@ -663,6 +663,14 @@ static enum mv_rate rate_lookup(uint32_t num, uint32_t den, double* hz) {
   return MV_RATE_INVALID;
 }
 
+enum mv_vfmt mv_video_format_id(const struct mv_video_format* f) {
+  if (f->width != 1920 || f->height != 1080 || !f->rate_den) return MV_VFMT_OTHER;
+  /* 60000/1001 と約分・倍分した表記も同じ値とみなす */
+  const uint64_t num = (uint64_t)f->rate_num * 1001u;
+  if (f->interlace) return num == 30000ull * f->rate_den ? MV_VFMT_1080I5994 : MV_VFMT_OTHER;
+  return num == 60000ull * f->rate_den ? MV_VFMT_1080P5994 : MV_VFMT_OTHER;
+}
+
 static bool is_mid(const char* mid, const char* name) { return mid && !strcasecmp(mid, name); }
 
 static int find_mid(const struct mv_sdp* sdp, const char* mid) {
@@ -729,19 +737,13 @@ static void check_video(const struct mv_sdp_media* m, struct mv_stream* st, stru
         on *= 2;
     }
     f->out_rate = rate_lookup(on, od, &f->out_rate_hz);
-    if (f->out_rate == MV_RATE_INVALID)
-      V_ERR(v, "exactframerate=%u/%u%s は対応範囲外（出力 %.3f/s を扱えない）", m->rate_num,
-            m->rate_den, m->interlace ? "（interlace）" : "", f->out_rate_hz);
-    /* 帯域の上限（IF-VID-05）: 1 系統あたり 1080/59.94i 相当まで。4 系統で 10GbE に収める */
-    if (m->width && m->height) {
-      const double px = (double)m->width * m->height * ((double)m->rate_num / m->rate_den);
-      const double limit = 1920.0 * 1080.0 * 30.0 * 1.0001;
-      if (px > limit)
-        V_ERR(v,
-              "%ux%u%s exactframerate=%u/%u は帯域の上限を超える（1 系統あたり 1080/59.94i "
-              "相当まで。4 系統同時受信を 10GbE に収めるため。IF-VID-05）",
-              m->width, m->height, m->interlace ? "i" : "p", m->rate_num, m->rate_den);
-    }
+    /* 受け付けるのは 1080/59.94i と 1080/59.94p の 2 つだけ（IF-VID-01、IF-VID-02）。
+     * 59.94p を同時に受信できる本数の制限は、系統をまたぐため mv_admit.c で判定する */
+    if (m->width && m->height && mv_video_format_id(f) == MV_VFMT_OTHER)
+      V_ERR(v,
+            "%ux%u%s exactframerate=%u/%u は対応範囲外。受け付けるのは 1080/59.94i（interlace あり、"
+            "30000/1001）と 1080/59.94p（interlace なし、60000/1001）だけ（IF-VID-02）",
+            m->width, m->height, m->interlace ? "i" : "p", m->rate_num, m->rate_den);
   }
 
   if (m->pm == MV_PM_NONE)
@@ -756,9 +758,6 @@ static void check_video(const struct mv_sdp_media* m, struct mv_stream* st, stru
            "interlace＋exactframerate=%u/%u → フィールドレート %.3f/s、1 フィールド %u ライン"
            "（exactframerate はフレームレートであり出力レートではない。IF-VID-07）",
            m->rate_num, m->rate_den, f->out_rate_hz, f->field_height);
-  if (!(m->width == 1920 && m->height == 1080 && m->interlace && m->rate_num == 30000 &&
-        m->rate_den == 1001))
-    V_NOTE(v, "1080/59.94i 以外のフォーマット（IF-VID-02: SDP に準じる。4 系統の一致は FR-VID-04 で判定）");
 }
 
 static void check_audio(const struct mv_sdp_media* m, struct mv_stream* st, struct mv_verdict* v) {

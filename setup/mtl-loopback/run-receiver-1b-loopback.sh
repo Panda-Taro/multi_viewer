@@ -5,12 +5,14 @@
 # MultiViewer ステップ1b ― 受信部の 4 系統化と、合成部への受け渡し（共有メモリ）の検証
 # MultiViewer ステップ1c ― MTL のスケジューラの分割の検証（SCENARIOS=S）
 # MultiViewer ステップ1d ― 送信側を 2 スケジューラに分けて 4 系統 59.940/s を測る（SCENARIOS=T）
+# MultiViewer ステップ1e ― 1080/59.94p の受信、受信中の素材の切り替え、重複と本数の拒否（SCENARIOS=U）
 # （VM のループバック、検証専用）
 #
 # 実行方法（リポジトリの最上位で）:
 #   sudo bash setup/mtl-loopback/run-receiver-1b-loopback.sh               （1b: P F B）
 #   sudo SCENARIOS=S bash setup/mtl-loopback/run-receiver-1b-loopback.sh   （1c: S）
 #   sudo SCENARIOS=T bash setup/mtl-loopback/run-receiver-1b-loopback.sh   （1d: T）
+#   sudo SCENARIOS=U bash setup/mtl-loopback/run-receiver-1b-loopback.sh   （1e: U）
 #
 # 前提: setup/verify-environment.sh で MTL を /opt/multiviewer-verify/prefix に導入済みであること。
 #       ステップ1a の検証（run-receiver-loopback.sh）と同じ仕組みで動く。
@@ -18,8 +20,8 @@
 # このスクリプトがやること:
 #   1) 前提の確認（root、導入済みの MTL、lo の状態、/dev/shm の空き。すべて読み取りのみ）
 #   2) ビルド: 受信部（mv-receiver）、検証用の受け側（mv-ipc-consumer）、単体試験（test_sdp、
-#      test_ipc）、送信プログラム（mtl-st2110-tx）を /opt/multiviewer-verify/receiver-1b/ に作る
-#   3) 単体試験（MTL 不要）: SDP の解釈、共有メモリの取り決め（seqlock、epoch、状態の受け渡し）
+#      test_admit、test_ipc）、送信プログラム（mtl-st2110-tx）を /opt/multiviewer-verify/receiver-1b/ に作る
+#   3) 単体試験（MTL 不要）: SDP の解釈、操作の受け付けの判定（重複、59.94p の本数）、共有メモリの取り決め（seqlock、epoch、状態の受け渡し）
 #   4) 安全確認（--preflight）: Hyper-V の vdev_netvsc が SSH の NIC に触れないことを確かめる（付録F-4）
 #   5) hugepages（2MiB）の一時確保（永続設定には書かない。終了時に元の値へ戻す）
 #   6) 試験
@@ -55,6 +57,18 @@
 #           （VM の CPU が足りず、受信部の性能を測れていない）。送信が 59.94/s を出せなかった構成は
 #           「判定できず」。ステップ1c の 4 系統の頭打ちが送信側だった理由は、MTL が送信の 1080i の
 #           帯域を 1 系統 647 Mbps と数えるため（受信は 1294）。帯域枠 2600 では送信は 1 つに収まる
+#        U  ステップ1e: 1080/59.94p と、受信中の操作（要件定義書 v6.1）。どれも 4 vCPU に収まる構成で、
+#           受信部のスケジューラは 1 個（lcore 1）、送信は CPU 2,3
+#             u1  59.94p を 1 系統。59.94 枚/秒、1 枚 1080 ライン、欠け 0
+#             u2  59.94p を 2 系統（同時に受信できる上限）。同上
+#             u3  59.94i を 2 系統受信しながら、系統1 の素材を 3 回切り替える（送信は 3 本）。画素に書いた
+#                 系統番号で新しい素材に替わったこと、系統2 が欠けないこと。指示から最初の 1 枚までの時間を
+#                 記録し、目標の 1 秒（FR-SRC-18）と比べる（超えても FAIL にはしない）
+#             u4  59.94p を 2 系統（送信は系統1 だけ）、59.94i を 1 系統（系統3）、Leave を 1 系統（系統4）。
+#                 系統3 と系統4 に、重複・3 本目の 59.94p・対応範囲外の SDP を設定し、系統4 は有効に戻す
+#                 操作もする。すべて拒否され、系統3 は欠けずに受信を続け、系統4 は Leave と元の割り当てを
+#                 保ち、理由と時刻が状態 JSON（last_rejection）に残ること
+#           59.94p 2 系統＋59.94i 2 系統は、VM では行わない（実機で行う）
 #   7) 判定のまとめ（report.txt）。確認1（系統番号の一貫性）と確認6（第1／第2の交互、
 #      rtp_timestamp の単調増加）は P の結果から判定する
 #   メモリの記録（ステップ1c）: 実行中ずっと、1 秒ごとに hugepages と通常のメモリ（/proc/meminfo）、
@@ -104,15 +118,20 @@
 #                    t2  = t2:2600:1-2:0,3:1300 受信部 2 個、送信 2 個（参考。CPU が重ならない組み合わせ）
 #                    t2x = t2x:2600:1-2:2,3:1300 依頼の表どおり（受信部の lcore 2 と送信の CPU 2 が重なる）
 #                  最初の構成で T を判定し、2 つ目以降は参考とする
+#   ステップ1e（U）:
+#   U_CASES        U で行う試験（既定 "u1 u2 u3 u4"）
+#   U_RUN_S        U の各試験で送信する秒数（既定 30。28 以上。u3・u4 は受信開始の 10〜20.5 秒後に操作する）
 #
 # ログの保存先: /opt/multiviewer-verify/logs/receiver-1b-<日時>（S を含むときは receiver-1c-<日時>、
-#               T を含むときは receiver-1d-<日時>）
+#               T を含むときは receiver-1d-<日時>、U を含むときは receiver-1e-<日時>）
 #
 # 終了コード: 0=判定がすべて PASS / 1=FAIL、または「観測できず」「判定できず」「測定不能」あり / 3=準備失敗・安全確認で中止
 #   性能（P）で 4 系統が成立しないことは FAIL に数えない（VM の性能の記録として残す）
 #   S は、分割した構成（2・4）で 2 点目（スケジューラの分散）が成り立ち、かつ成立した構成（1・3 点目が
 #   成り立ち、2 点目が成り立つか対象外）が 1 つ以上あれば PASS。送信が 59.94/s を出せなかった構成は「判定できず」
 #   T は、最初の構成（既定 t1）が成立すれば PASS。あわせて、送信が 2 つのスケジューラに分かれたか（作業A）を判定する
+#   U は、行った試験がすべて PASS であること。送信が 59.94/s を出せずに満たせなかったものは「判定できず」、
+#   VM の CPU が尽きて満たせなかったものは「測定不能」
 #   「観測できず」: 観測できる時間がなかった（例: 受け側が送信の停止より前に終わっていた）。FAIL とは
 #   区別して理由とともに示す。各試験の実際の時刻は timeline.txt に残る
 # =============================================================================
@@ -124,7 +143,7 @@ PREFIX="${VERIFY_ROOT}/prefix"
 WORK_DIR="${VERIFY_ROOT}/receiver-1b"
 TS="$(date +%Y%m%d-%H%M%S)"
 SCENARIOS="${SCENARIOS:-P F B}"
-case " ${SCENARIOS} " in *" T "*) LOG_TAG="receiver-1d" ;; *" S "*) LOG_TAG="receiver-1c" ;; *) LOG_TAG="receiver-1b" ;; esac
+case " ${SCENARIOS} " in *" U "*) LOG_TAG="receiver-1e" ;; *" T "*) LOG_TAG="receiver-1d" ;; *" S "*) LOG_TAG="receiver-1c" ;; *) LOG_TAG="receiver-1b" ;; esac
 OUT="${VERIFY_ROOT}/logs/${LOG_TAG}-${TS}"
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_DIR="$(cd "${SCRIPT_DIR}/../.." && pwd)"
@@ -135,6 +154,8 @@ RX_BIN="${WORK_DIR}/mv-receiver"
 CON_BIN="${WORK_DIR}/mv-ipc-consumer"
 TEST_SDP_BIN="${WORK_DIR}/test_sdp"
 TEST_IPC_BIN="${WORK_DIR}/test_ipc"
+TEST_ADMIT_BIN="${WORK_DIR}/test_admit"
+JUDGE_U="${SCRIPT_DIR}/judge-switch.py"
 TX_BIN="${WORK_DIR}/mtl-st2110-tx"
 
 # hugepages の判定・一時確保・復元（HUGEPAGES_2M・HP_PROFILE・HP_DIR・HP_NR もここで決まる）
@@ -152,6 +173,8 @@ SPLITS="${SPLITS:-1 2 4}"
 SPLIT_RUN_S="${SPLIT_RUN_S:-30}"
 PLANS="${PLANS:-}"
 T_PLANS="${T_PLANS:-t1 t2}"
+U_CASES="${U_CASES:-u1 u2 u3 u4}"
+U_RUN_S="${U_RUN_S:-30}"
 # T で「測定不能」とする目安（成立しなかった構成について。CPU が足りずに受信部を測れていない）
 T_SYS_FULL_PCT=97
 T_STEAL_PCT=2
@@ -169,6 +192,10 @@ VSDP[1]="lb-video-bpm-refclk55.sdp";    VPORT[1]=20000
 VSDP[2]="lb-video-gpm-refclk127.sdp";   VPORT[2]=20200
 VSDP[3]="lb-video-ch3-bpm-refclk0.sdp"; VPORT[3]=20400
 VSDP[4]="lb-video-ch4-gpm-refclk1.sdp"; VPORT[4]=20600
+# 1080/59.94p の試験用 SDP（U）。3 本目は拒否を確かめるためだけに使い、送信しない
+P1_SDP="lb-video-p1-1080p5994-bpm.sdp"; P1_PORT=20800
+P2_SDP="lb-video-p2-1080p5994-gpm.sdp"
+P3_SDP="lb-video-p3-1080p5994-gpm.sdp"
 AUDIO_SDP="${SAMPLES}/${AUDIO_SDP_NAME}"
 
 RX_PID=""
@@ -432,6 +459,7 @@ timeout --preserve-status 5 true >/dev/null 2>&1 && TO_KEEP=(--preserve-status)
 [ -f "$HP_NR" ] || die "${HP_NR} がありません（2MiB の hugepages を使えないカーネル構成）。"
 [ -d /dev/shm ] || die "/dev/shm がありません（共有メモリを置けない）。"
 num_ok "$RUN_S" ">= ${STOP_AT} + 6" || die "RUN_S（${RUN_S}）は STOP_AT（${STOP_AT}）+ 6 以上にしてください。"
+[[ "$U_RUN_S" =~ ^[0-9]+$ ]] && [ "$U_RUN_S" -ge 28 ] || die "U_RUN_S（${U_RUN_S}）は 28 以上の整数にしてください。"
 [[ "$SPLIT_RUN_S" =~ ^[0-9]+$ ]] && [ "$SPLIT_RUN_S" -ge 15 ] || die "SPLIT_RUN_S（${SPLIT_RUN_S}）は 15 以上の整数にしてください（MTL の統計は 10 秒ごと）。"
 case "$STOP_CH" in 1|2|3|4) ;; *) die "STOP_CH は 1〜4" ;; esac
 
@@ -520,6 +548,7 @@ GOV_LINE=$( [ -r "$GOV_F" ] && cat "$GOV_F" 2>/dev/null || echo "無し（${GOV_
     say "                      S は受信部に lcore（CPU 1〜s）、送信に CPU（--cpus。lcore を使わずスレッドで動かす）を指定"
     say "設定（S）           : SPLITS=\"${SPLITS}\" SPLIT_RUN_S=${SPLIT_RUN_S} PLANS=\"${PLANS}\""
     say "設定（T）           : T_PLANS=\"${T_PLANS}\"（測定不能の目安: 全体 ${T_SYS_FULL_PCT}% 以上、または steal ${T_STEAL_PCT}% 以上）"
+    say "設定（U）           : U_CASES=\"${U_CASES}\" U_RUN_S=${U_RUN_S}"
     say "/dev/dri            : ${DRI_LINE}"
     say "vainfo              : ${VA_LINE}"
     say "ffmpeg エンコーダ   : ${FF_LINE}"
@@ -541,8 +570,8 @@ phase "ビルド"
 say "ビルド: ${WORK_DIR}"
 MTL_FLAGS=$(pkg-config --cflags --libs mtl)
 {
-    echo "+ make -C ${RX_DIR} BUILD=${WORK_DIR} RPATH_FLAGS=... (test_sdp test_ipc mv-ipc-consumer mv-receiver)"
-    make -C "$RX_DIR" BUILD="$WORK_DIR" RPATH_FLAGS="$RPATH_FLAGS" "$TEST_SDP_BIN" "$TEST_IPC_BIN" "$CON_BIN" "$RX_BIN" || exit 1
+    echo "+ make -C ${RX_DIR} BUILD=${WORK_DIR} RPATH_FLAGS=... (test_sdp test_admit test_ipc mv-ipc-consumer mv-receiver)"
+    make -C "$RX_DIR" BUILD="$WORK_DIR" RPATH_FLAGS="$RPATH_FLAGS" "$TEST_SDP_BIN" "$TEST_ADMIT_BIN" "$TEST_IPC_BIN" "$CON_BIN" "$RX_BIN" || exit 1
     echo "+ gcc -std=gnu11 -O2 -g -Wall -Wextra -I${RX_DIR}/src -o ${TX_BIN} ${TX_SRC} mv_sdp.c mv_netvsc_guard.c mv_sch_info.c ${MTL_FLAGS} -lpthread -lm ${RPATH_FLAGS}"
     # shellcheck disable=SC2086  # pkg-config の出力と RPATH_FLAGS は空白で区切って渡す
     gcc -std=gnu11 -O2 -g -Wall -Wextra -I"${RX_DIR}/src" -o "$TX_BIN" "$TX_SRC" \
@@ -568,14 +597,17 @@ say "単体試験（MTL 不要）"
 "$TEST_SDP_BIN" "$SAMPLES" >"${OUT}/test_sdp.txt" 2>&1
 TEST_SDP_RC=$?
 say "  SDP: $(tail -n 1 "${OUT}/test_sdp.txt")（${OUT}/test_sdp.txt）"
+"$TEST_ADMIT_BIN" >"${OUT}/test_admit.txt" 2>&1
+TEST_ADMIT_RC=$?
+say "  操作の受け付け: $(tail -n 1 "${OUT}/test_admit.txt")（${OUT}/test_admit.txt）"
 "$TEST_IPC_BIN" >"${OUT}/test_ipc.txt" 2>&1
 TEST_IPC_RC=$?
 say "  共有メモリ: $(tail -n 1 "${OUT}/test_ipc.txt")（${OUT}/test_ipc.txt）"
 grep '^並行試験\|^NG' "${OUT}/test_ipc.txt" | sed 's/^/    /'
-if [ "$TEST_SDP_RC" -eq 0 ] && [ "$TEST_IPC_RC" -eq 0 ]; then
-    set_result U PASS "test_sdp・test_ipc とも合格"
+if [ "$TEST_SDP_RC" -eq 0 ] && [ "$TEST_ADMIT_RC" -eq 0 ] && [ "$TEST_IPC_RC" -eq 0 ]; then
+    set_result UNIT PASS "test_sdp・test_admit・test_ipc とも合格"
 else
-    set_result U FAIL "test_sdp の終了コード ${TEST_SDP_RC}、test_ipc の終了コード ${TEST_IPC_RC}"
+    set_result UNIT FAIL "test_sdp の終了コード ${TEST_SDP_RC}、test_admit の終了コード ${TEST_ADMIT_RC}、test_ipc の終了コード ${TEST_IPC_RC}"
 fi
 
 # --check-sdp: 4 系統＋音声の SDP を一度に解釈し、系統の一覧に番号どおり出ることを確かめる
@@ -604,7 +636,7 @@ if [ "$PREFLIGHT_ONLY" = "1" ]; then
     hp_check
     hr
     say "PREFLIGHT_ONLY=1 のため、ここで終了します（hugepages も MTL も触っていません）。"
-    say "単体試験: ${RESULT[U]}  ${REASON[U]}"
+    say "単体試験: ${RESULT[UNIT]}  ${REASON[UNIT]}"
     say "保存先: ${OUT}"
     exit 0
 fi
@@ -638,7 +670,7 @@ run_case() {
     local name="$1" stop="$2" con_ch="$3" d="${OUT}/$1" rargs=() targs=() k i
     mkdir -p "$d"
     CASE_RX_STARTED=0; CASE_TX_RC=""; CASE_RX_RC=""; CASE_RX_STOP_S=""
-    CASE_REL_CAP=""; CASE_CAP_WRITTEN=""; CASE_REL_CON_END=""
+    CASE_REL_CAP=""; CASE_CAP_WRITTEN=""; CASE_REL_CON_END=""; CASE_TX_DELAY=""
     CPU_RX=""; CPU_TX=""; CPU_CON=""; CPU_SYS=""; CPU_STEAL=""; CPU_WIN=""
     SLEEP_LATE=""
     rargs=(--port-a kernel:lo --ipc-prefix "$IPC_PREFIX" --ipc-unlink --ipc-mode 0600
@@ -656,6 +688,8 @@ run_case() {
     [ -n "${CASE_RX_LCORES:-}" ] && rargs+=(--lcores "$CASE_RX_LCORES")
     [ -n "${CASE_TX_CPUS:-}" ] && targs+=(--cpus "$CASE_TX_CPUS")
     [ -n "${CASE_TX_QUOTA:-}" ] && [ "$CASE_TX_QUOTA" != 0 ] && targs+=(--data-quota-mbs-per-sch "$CASE_TX_QUOTA")
+    # ステップ1e（U）: 受信部へ渡す追加の引数（受信中の操作の予定、系統の有効／無効）。run_u が local で渡す
+    [ -n "${CASE_RX_EXTRA[*]:-}" ] && rargs+=("${CASE_RX_EXTRA[@]}")
     printf '%q ' "$RX_BIN" "${rargs[@]}" >"${d}/command-receiver.txt"
     printf '%q ' "$TX_BIN" "${targs[@]}" >"${d}/command-tx.txt"
     shm_clean
@@ -680,6 +714,8 @@ run_case() {
         return
     fi
     CASE_RX_STARTED=1
+    local rx_t0
+    rx_t0=$(now_s)   # 受信部の「受信を開始」から 1 秒以内の時刻
     say "  受信部を起動しました（${i} 秒）。共有メモリ: $(ls /dev/shm 2>/dev/null | grep -c "^${IPC_PREFIX}-") 個"
     ls -l /dev/shm/"${IPC_PREFIX}"-* >"${d}/shm-objects.txt" 2>&1
 
@@ -708,6 +744,16 @@ run_case() {
         tail -n 20 "${d}/tx.log" | sed 's/^/    /'
     else
         phase "${name}: 送信中"
+        CASE_TX_DELAY=$(t_diff "$rx_t0" "$t0")
+        if [ "${CASE_HISTORY:-0}" = 1 ]; then
+            # 状態 JSON の履歴（0.25 秒ごと。送信が終われば止まる）。拒否の記録を 1 件ずつ確かめるため
+            (
+                while kill -0 "$TX_PID" 2>/dev/null; do
+                    cat "${d}/status.json" 2>/dev/null
+                    sleep 0.25
+                done
+            ) >"${d}/status-history.jsonl" &
+        fi
         say "  送信を開始しました（${RUN_S} 秒$( [ -n "$stop" ] && echo "、系統 ${stop%@*} は ${stop#*@} 秒で停止" )）。"
         # CPU の計測（送信開始の 3 秒後から）
         sleep_until "$(t_plus "$t0" 3)"
@@ -794,6 +840,7 @@ run_case() {
         [ -n "$stop" ] && echo "stop_video_at=${stop#*@}（系統 ${stop%@*}。送信側の時計で、送信開始から）"
         [ -n "$stop" ] && echo "status_after_stop_copied_at=${CASE_REL_CAP:-?}"
         [ -n "$stop" ] && echo "status_after_stop_written_at=${CASE_CAP_WRITTEN:-?}（受信部がその内容を書いた時刻）"
+        echo "receiver_started_before_tx_s=${CASE_TX_DELAY:-?}（受信部の予定（--switch-at 等）は受信開始からの秒）"
         echo "cpu_window_s=${CPU_WIN:-?}"
         echo "consumer_stopped_at=${CASE_REL_CON_END}"
         echo "receiver_stop_s=${CASE_RX_STOP_S}（SIGTERM から終了まで）"
@@ -822,17 +869,19 @@ sch_summary() {
 }
 
 # 受信部側（summary.txt）の映像 1 系統。$1=summary $2=系統 $3=送った秒数 $4=出力先
+# 1 枚のライン数と大きさは 1080/59.94i のフィールドが既定。1080/59.94p は JF_LINES・JF_SIZE で渡す
 judge_rx_video() {
+    local jl="${JF_LINES:-540}" jz="${JF_SIZE:-2592000}"
     local s="$1" k="$2" secs="$3" p="video$2" fails=() exp fields rate inc
     exp=$(kv "$p.expected_rate" "$s"); fields=$(kv "$p.fields" "$s"); rate=$(kv "$p.rate_fps" "$s"); inc=$(kv "$p.incomplete" "$s")
     [ "$(kv "$p.config_state" "$s")" = active ] || fails+=("系統の状態 $(kv "$p.config_state" "$s")（期待 active）")
     num_ok "$fields" ">= ${secs} * ${exp:-0} * 0.8" || fails+=("フィールド数 ${fields:-なし}（期待 ${secs} 秒 × ${exp:-?} の 8 割以上）")
     num_ok "$rate" ">= ${exp:-0} * 0.98 && x <= ${exp:-0} * 1.02" || fails+=("受信レート ${rate:-なし}/s（期待 ${exp:-?} ±2%）")
     num_ok "$inc" "<= ${fields:-0} * 0.01" || fails+=("欠けたフィールド ${inc:-?} 件（1% 超）")
-    [ "$(kv "$p.field_lines_min" "$s")" = 540 ] && [ "$(kv "$p.field_lines_max" "$s")" = 540 ] ||
-        fails+=("フィールドのライン数 $(kv "$p.field_lines_min" "$s")〜$(kv "$p.field_lines_max" "$s")（期待 540）")
-    [ "$(kv "$p.data_size" "$s")" = 2592000 ] && [ "$(kv "$p.linesize" "$s")" = 4800 ] ||
-        fails+=("data_size $(kv "$p.data_size" "$s")／linesize $(kv "$p.linesize" "$s")（期待 2592000／4800）")
+    [ "$(kv "$p.field_lines_min" "$s")" = "$jl" ] && [ "$(kv "$p.field_lines_max" "$s")" = "$jl" ] ||
+        fails+=("フィールドのライン数 $(kv "$p.field_lines_min" "$s")〜$(kv "$p.field_lines_max" "$s")（期待 ${jl}）")
+    [ "$(kv "$p.data_size" "$s")" = "$jz" ] && [ "$(kv "$p.linesize" "$s")" = 4800 ] ||
+        fails+=("data_size $(kv "$p.data_size" "$s")／linesize $(kv "$p.linesize" "$s")（期待 ${jz}／4800）")
     [ "$(kv "$p.parity_errors" "$s")" = 0 ] || fails+=("第1／第2の並びの乱れ $(kv "$p.parity_errors" "$s") 件")
     [ "$(kv "$p.rtp_grid_errors" "$s")" = 0 ] || fails+=("rtp_timestamp の周期外れ $(kv "$p.rtp_grid_errors" "$s") 件")
     [ "$(kv "$p.ipc.oversize" "$s")" = 0 ] || fails+=("共有メモリに入らなかったフィールド $(kv "$p.ipc.oversize" "$s") 件")
@@ -1551,6 +1600,193 @@ t_overall() {
     fi
 }
 
+# --- U: 1080/59.94p、受信中の切り替え、拒否（ステップ1e）-----------------------------
+declare -A U_RES U_NOTE
+U_NAMES=()
+
+# 送信が、送った系統のすべてで 59.94/s を出せたか。$1=試験のディレクトリ $2…=系統。U_TXOK・U_TXL に入れる
+u_tx_rate() {
+    local d="$1" k txs tf tr
+    shift
+    U_TXOK=1; U_TXL=()
+    txs=$(kv tx.seconds "${d}/tx.log")
+    for k in "$@"; do
+        tf=$(kv "tx.video${k}.frames_sent" "${d}/tx.log"); [ -n "$tf" ] || tf=$(kv "tx.video${k}.fields" "${d}/tx.log")
+        tr=$(awk -v f="${tf:-0}" -v t="${txs:-0}" 'BEGIN { if (t > 0) printf "%.3f", f / t; else print "?" }')
+        U_TXL+=("系統${k} ${tr}/s")
+        num_ok "$tr" ">= 59.94 * 0.97" || U_TXOK=0
+    done
+    [ "$CASE_TX_RC" = 0 ] || U_TXOK=0
+}
+
+# judge-switch.py を実行し、結果を U_OP（動作の不合格）・U_LOSS（欠け等の不合格）へ加える
+u_judge() {
+    local d="$1" what="$2" rc
+    shift 2
+    python3 "$JUDGE_U" "$@" 2>&1 | tee -a "${d}/judge.txt"
+    rc=${PIPESTATUS[0]}
+    case "$rc" in
+        0) ;;
+        2) U_LOSS+=("$what") ;;
+        *) U_OP+=("$what") ;;
+    esac
+}
+
+# 受信部と受け側の集計で、系統 $2 が 59.94/s で受信できたかを見る
+u_rx() {
+    local d="$1" k="$2" exp
+    judge_rx_video "${d}/summary.txt" "$k" "$RUN_S" "${d}/judge.txt"
+    [ "$JR" = PASS ] || U_LOSS+=("受信部 系統${k}")
+    exp=$(kv "video${k}.expected_rate" "${d}/summary.txt")
+    judge_con_video "${d}/consumer.txt" "$k" "${exp:-59.94}" "${d}/judge.txt"
+    [ "$JC" = PASS ] || U_LOSS+=("受け側 系統${k}")
+}
+
+# 系統 $2 の受信セッションを作った回数が $3 であること（1＝操作の間も作り直していない）
+u_sessions() {
+    local got
+    got=$(kv "video$2.sessions" "$1/summary.txt")
+    [ "$got" = "$3" ] || U_OP+=("系統$2 の受信セッションを作った回数 ${got:-なし}（期待 $3）")
+}
+
+run_u() {
+    local name="$1" kind="U-$1" k why="" res note=""
+    local d="${OUT}/U-$1" RUN_S="$U_RUN_S"
+    local CASE_RX_QUOTA=0 CASE_RX_LCORES=1 CASE_TX_CPUS="2,3" CASE_TX_QUOTA=2600 CASE_HISTORY=0
+    local CASE_RX_EXTRA=() tx_ch=() con_ch steps=() ev_first="" ev_last="" sw="" n
+    U_OP=(); U_LOSS=()
+    RX_V=(); TX_V=()
+    # 送信の帯域枠 2600: 59.94p は 1 系統 2589 Mbps なので 1 つのスケジューラに 1 系統（音声は 8）
+    case "$name" in
+        u1)
+            why="59.94p 1 系統＋音声"
+            RX_V[1]="${SAMPLES}/${P1_SDP}"; TX_V[1]="${RX_V[1]}"; tx_ch=(1); con_ch=1 ;;
+        u2)
+            why="59.94p 2 系統＋音声"
+            RX_V[1]="${SAMPLES}/${P1_SDP}"; TX_V[1]="${RX_V[1]}"
+            RX_V[2]="${SAMPLES}/${P2_SDP}"; TX_V[2]="${RX_V[2]}"; tx_ch=(1 2); con_ch=1,2 ;;
+        u3)
+            why="59.94i 2 系統＋音声。系統1 の素材を、送信側の系統 1→3→1→3 の順に切り替える（受信開始から 10・15・20 秒）"
+            CASE_TX_QUOTA=1300   # 59.94i の送信は 1 系統 647 Mbps。2 系統ずつに分かれる
+            for k in 1 2 3; do TX_V[$k]="${SAMPLES}/${VSDP[$k]}"; done
+            RX_V[1]="${TX_V[1]}"; RX_V[2]="${TX_V[2]}"; tx_ch=(1 2 3); con_ch=1,2
+            CASE_RX_EXTRA=(--switch-at "1:10:${TX_V[3]}" --switch-at "1:15:${TX_V[1]}" --switch-at "1:20:${TX_V[3]}")
+            ev_first=10; ev_last=20 ;;
+        u4)
+            why="59.94p 2 系統（送信は系統1 だけ）＋59.94i 1 系統（系統3）＋Leave（系統4）＋音声。系統3・4 への操作がすべて拒否される"
+            TX_V[1]="${SAMPLES}/${P1_SDP}"; TX_V[3]="${SAMPLES}/${VSDP[3]}"; tx_ch=(1 3); con_ch=1,2,3,4
+            RX_V[1]="${TX_V[1]}"; RX_V[2]="${SAMPLES}/${P2_SDP}"; RX_V[3]="${TX_V[3]}"
+            RX_V[4]="${SAMPLES}/${P1_SDP}"   # Leave なので系統1 と同じ素材を割り当てられる。有効に戻すと重複になる
+            CASE_RX_EXTRA=(--video4-enabled off
+                --switch-at "3:10:${SAMPLES}/${P1_SDP}" --switch-at "3:12:${SAMPLES}/${P3_SDP}"
+                --switch-at "3:14:${SAMPLES}/ng-video-1080p2997.sdp"
+                --switch-at "4:16:${SAMPLES}/${P2_SDP}" --switch-at "4:17.5:${SAMPLES}/${P3_SDP}"
+                --switch-at "4:19:${SAMPLES}/ng-video-720p5994.sdp" --enable-at 4:20.5)
+            steps=("10/3/duplicate/set_source/${P1_SDP}/active/${VSDP[3]}"
+                "12/3/limit_1080p5994/set_source/${P3_SDP}/active/${VSDP[3]}"
+                "14/3/sdp/set_source/ng-video-1080p2997.sdp/active/${VSDP[3]}"
+                "16/4/duplicate/set_source/${P2_SDP}/disabled/${P1_SDP}"
+                "17.5/4/limit_1080p5994/set_source/${P3_SDP}/disabled/${P1_SDP}"
+                "19/4/sdp/set_source/ng-video-720p5994.sdp/disabled/${P1_SDP}"
+                "20.5/4/duplicate/enable/${P1_SDP}/disabled/${P1_SDP}")
+            ev_first=10; ev_last=20.5; CASE_HISTORY=1 ;;
+        *) say "U_CASES の ${name} は飛ばします（u1〜u4）。"; return ;;
+    esac
+    U_NAMES+=("$name")
+    hr
+    say "${kind}: ${why}。${RUN_S} 秒"
+    run_case "$kind" "" "$con_ch"
+    : >"${d}/judge.txt"
+    if [ "$CASE_RX_STARTED" -ne 1 ] || [ ! -s "${d}/summary.txt" ] || [ ! -s "${d}/consumer.txt" ]; then
+        U_RES[$name]=FAIL; U_NOTE[$name]="受信部または受け側の集計が無い（${d}。receiver.log、tx.log を参照）"
+        say "  ${kind}: FAIL（${U_NOTE[$name]}）"
+        return
+    fi
+    u_tx_rate "$d" "${tx_ch[@]}"
+
+    case "$name" in
+        u1|u2)
+            local JF_LINES=1080 JF_SIZE=5184000
+            for k in "${tx_ch[@]}"; do u_rx "$d" "$k"; done
+            u_judge "$d" "欠け" steady "$d" "$con_ch" 1080
+            ;;
+        u3)
+            u_rx "$d" 2
+            u_judge "$d" "系統2 の受信の継続" steady "$d" 2 540
+            u_judge "$d" "系統1 の切り替え" switch "$d" 1 1,3,1,3
+            u_sessions "$d" 2 1
+            u_sessions "$d" 1 4
+            [ "$(kv video1.switches "${d}/summary.txt")" = 3 ] ||
+                U_OP+=("切り替えの記録 $(kv video1.switches "${d}/summary.txt") 件（期待 3）")
+            local over=0 f c
+            for n in 1 2 3; do
+                f=$(kv "video1.switch${n}.first_ms" "${d}/summary.txt"); c=$(kv "video1.switch${n}.complete_ms" "${d}/summary.txt")
+                sw+="${sw:+、}${n} 回目 ${f:-?}／${c:-?} ms"
+                num_ok "$c" ">= 0" || U_OP+=("${n} 回目の切り替えの時間を測れていない")
+                num_ok "$c" ">= 0 && x <= 1000" || over=1
+            done
+            sw="指示から最初の 1 枚／欠けのない最初の 1 枚まで: ${sw}（目標 1 秒以内。$( [ "$over" -eq 0 ] && echo "3 回とも以内" || echo "超えたものがある" )）"
+            echo "  ${sw}" | tee -a "${d}/judge.txt"
+            ;;
+        u4)
+            u_judge "$d" "拒否の記録と、その後の状態" reject "$d" "${steps[@]}"
+            u_rx "$d" 3
+            u_judge "$d" "系統3 の受信の継続" steady "$d" 3 540
+            JF_LINES=1080 JF_SIZE=5184000 u_rx "$d" 1
+            u_judge "$d" "系統1 の受信の継続" steady "$d" 1 1080
+            for k in 1 2 3; do u_sessions "$d" "$k" 1; done
+            u_sessions "$d" 4 0
+            echo "  終了直前の状態 JSON（status-running.json）:" | tee -a "${d}/judge.txt"
+            check_status "${d}/status-running.json" \
+                "1:active:receiving:${P1_SDP}:${P1_PORT};2:active:-:${P2_SDP}:-;3:active:receiving:${VSDP[3]}:${VPORT[3]};4:disabled:disabled:${P1_SDP}:${P1_PORT}" |
+                sed 's/^/  /' | tee -a "${d}/judge.txt"
+            [ "${PIPESTATUS[0]}" -eq 0 ] || U_OP+=("終了直前の状態")
+            ;;
+    esac
+    judge_audio "${d}/summary.txt" "${d}/consumer.txt" "${d}/judge.txt"
+    [ "$JA" = PASS ] || U_LOSS+=("音声")
+
+    # --- 結果 ---
+    local cpufull=0 obs=1
+    num_ok "${CPU_SYS:-x}" ">= ${T_SYS_FULL_PCT}" && cpufull=1
+    num_ok "${CPU_STEAL:-x}" ">= ${T_STEAL_PCT}" && cpufull=1
+    # 操作は送信の間（前後に 1 秒以上の余裕）に行われたか
+    if [ -n "$ev_first" ]; then
+        num_ok "$CASE_TX_DELAY" "+ 2 <= ${ev_first}" && num_ok "$CASE_TX_DELAY" "+ ${RUN_S} - 4 >= ${ev_last}" || obs=0
+    fi
+    if [ "$obs" -eq 0 ]; then
+        res=観測できず
+        note="操作の予定（受信開始から ${ev_first}〜${ev_last} 秒）が送信の時間に収まっていない（送信の開始は受信開始の ${CASE_TX_DELAY:-?} 秒後）"
+    elif [ ${#U_OP[@]} -gt 0 ] && { [ "$name" = u4 ] || [ "$U_TXOK" -eq 1 ]; }; then
+        res=FAIL; note="$(join_ja "${U_OP[@]}" ${U_LOSS[@]+"${U_LOSS[@]}"})"
+    elif [ ${#U_OP[@]} -eq 0 ] && [ ${#U_LOSS[@]} -eq 0 ]; then
+        res=PASS
+    else
+        note="$(join_ja ${U_OP[@]+"${U_OP[@]}"} ${U_LOSS[@]+"${U_LOSS[@]}"})"
+        if [ "$U_TXOK" -eq 0 ]; then
+            res=判定できず; note="送信が 59.94/s を出せていない（送信側の不足のため、受信部の判定にならない）。参考: ${note}"
+        elif [ "$cpufull" -eq 1 ]; then
+            res=測定不能; note="VM の CPU が足りない。参考: ${note}"
+        else
+            res=FAIL
+        fi
+    fi
+    U_RES[$name]=$res; U_NOTE[$name]=$note
+    {
+        echo "${name}: ${res}${note:+  ${note}}"
+        echo "  内容: ${why}"
+        for k in "${tx_ch[@]}"; do
+            [ "$name" = u3 ] && [ "$k" != 2 ] && continue
+            echo "  系統${k}: $(kv "video${k}.rate_fps" "${d}/summary.txt")/s、$(kv "video${k}.field_lines_max" "${d}/summary.txt") ライン、欠け $(kv "video${k}.incomplete" "${d}/summary.txt")/$(kv "video${k}.fields" "${d}/summary.txt")、損失 $(kv "video${k}.mtl.a.lost" "${d}/summary.txt")、帯域枠 $(kv "video${k}.mtl.quota_mbs" "${d}/summary.txt") Mbps"
+        done
+        [ -n "$sw" ] && echo "  ${sw}"
+        echo "  送信: $( [ "$U_TXOK" -eq 1 ] && echo "59.94/s を出せた" || echo "59.94/s を出せていない" )  $(join_ja "${U_TXL[@]}")、映像が載った sch $(kv tx.sch_video_count "${d}/tx.log") 個、終了コード ${CASE_TX_RC}"
+        echo "  CPU: 全体 ${CPU_SYS:-?}%（${NCPU} CPU）、steal ${CPU_STEAL:-?}%、受信部 ${CPU_RX:-?}%、送信 ${CPU_TX:-?}%、受け側 ${CPU_CON:-?}%"
+    } >"${d}/u-summary.txt"
+    say "  ${kind}: ${res}${note:+  ${note}}"
+}
+
+U_SKIP=""
 C1=未実施; C6=未実施; F_C2=未実施; F_C3=未実施; F_C4=未実施; B_C5=未実施; F_WHY3=""; F_WHY4=""
 F_NOTE=""; B_NOTE=""; FN_USED=""
 for sc in $SCENARIOS; do
@@ -1631,6 +1867,15 @@ for sc in $SCENARIOS; do
                 t_overall
             fi
             ;;
+        U)
+            hr
+            if [ "$NCPU" -lt 4 ] || [ "$HAVE_PY" -ne 1 ]; then
+                U_SKIP="CPU ${NCPU} 個（4 個必要）、python3 $( [ "$HAVE_PY" -eq 1 ] && echo あり || echo "なし（判定に必要）" )"
+                say "U: 実行しません。${U_SKIP}"
+            else
+                for n in $U_CASES; do run_u "$n"; done
+            fi
+            ;;
         *) say "不明な試験 ${sc} は飛ばします。" ;;
     esac
 done
@@ -1661,7 +1906,7 @@ for sc in $SCENARIOS; do case "$sc" in P|F|B) HAS_1B=1 ;; esac; done
     hr
     say " 判定（ステップ1b の確認項目）"
     hr
-    say "単体試験（SDP、共有メモリ）                           : ${RESULT[U]}  ${REASON[U]}"
+    say "単体試験（SDP、操作の受け付け、共有メモリ）           : ${RESULT[UNIT]}  ${REASON[UNIT]}"
     say "確認1 系統番号の一貫性（設定・ログ・統計・共有メモリ）: ${C1}  P${LAST_P:-?} の結果（${OUT}/P${LAST_P:-?}/channels.txt）"
     say "確認2 1 系統の送信停止で他の系統が受信を続ける        : ${F_C2}  ${F_NOTE}"
     say "確認3 停止した系統を約 200ms で「保持不可」と判断     : ${F_C3}  受け側（FR-CMP-12、AC-CMP-08）${F_WHY3:+  観測できなかった理由: ${F_WHY3}}"
@@ -1689,7 +1934,7 @@ for sc in $SCENARIOS; do case "$sc" in P|F|B) HAS_1B=1 ;; esac; done
     say "各試験の詳細: ${OUT}/{P*,F,B}/judge.txt、receiver.log、tx.log、consumer.log、consumer-events.txt、summary.txt、consumer.txt、status*.json、stats.jsonl、cpu.txt"
   else
     hr
-    say "単体試験（SDP、共有メモリ）: ${RESULT[U]}  ${REASON[U]}"
+    say "単体試験（SDP、操作の受け付け、共有メモリ）: ${RESULT[UNIT]}  ${REASON[UNIT]}"
   fi
   if [ ${#SP_NAMES[@]} -gt 0 ]; then
     hr
@@ -1726,6 +1971,18 @@ for sc in $SCENARIOS; do case "$sc" in P|F|B) HAS_1B=1 ;; esac; done
         say "  構成ごと: $(for n in "${TP_NAMES[@]}"; do printf '%s=%s（1:%s 2:%s 3:%s 送信:%s、送信の sch %s 個） ' "$n" "${SP_RES[$n]}" "${SP_I1[$n]}" "${SP_I2[$n]}" "${SP_I3[$n]}" "$( [ "${SP_TXOK[$n]}" = 1 ] && echo OK || echo 不足 )" "${SP_TXSCH[$n]:-?}"; done)"
     say "各構成の詳細: ${OUT}/T-*/judge.txt、split-summary.txt、receiver.log、tx.log、mtl-sch-tx.txt、mtl-stat-*.txt、udp.txt、cpu.txt、cpu-threads.txt"
   fi
+  if [ ${#U_NAMES[@]} -gt 0 ] || [ -n "$U_SKIP" ]; then
+    hr
+    say " ステップ1e: 1080/59.94p の受信、受信中の切り替え、重複と本数の拒否（各 ${U_RUN_S} 秒、VM のループバック、kernel socket）"
+    hr
+    [ -n "$U_SKIP" ] && say "U の判定: 実施できず  ${U_SKIP}"
+    for n in ${U_NAMES[@]+"${U_NAMES[@]}"}; do
+        if [ -s "${OUT}/U-${n}/u-summary.txt" ]; then cat "${OUT}/U-${n}/u-summary.txt"; else say "${n}: ${U_RES[$n]}  ${U_NOTE[$n]}"; fi
+        say ""
+    done
+    [ ${#U_NAMES[@]} -gt 0 ] && say "U の判定: $(for n in "${U_NAMES[@]}"; do printf '%s=%s ' "$n" "${U_RES[$n]}"; done)"
+    say "各試験の詳細: ${OUT}/U-*/judge.txt、receiver.log、summary.txt、consumer-fields.csv、status-history.jsonl（u4）、tx.log、timeline.txt"
+  fi
     hr
     say " hugepages と通常のメモリ（段階ごと。${OUT}/memory.csv を 1 秒ごとに記録）"
     hr
@@ -1735,7 +1992,8 @@ for sc in $SCENARIOS; do case "$sc" in P|F|B) HAS_1B=1 ;; esac; done
 say "保存先: ${OUT}"
 
 FAILS=0
-for x in "${RESULT[U]}" "$C1" "$F_C2" "$F_C3" "$F_C4" "$B_C5" "$C6" "$S_RES" "$T_RES" "$T_TXSPLIT"; do
+for x in "${RESULT[UNIT]}" "$C1" "$F_C2" "$F_C3" "$F_C4" "$B_C5" "$C6" "$S_RES" "$T_RES" "$T_TXSPLIT" \
+    ${U_RES[@]+"${U_RES[@]}"} ${U_SKIP:+実施できず}; do
     case "$x" in FAIL|観測できず|判定できず|測定不能|実施できず) FAILS=$((FAILS + 1)) ;; esac
 done
 [ "$FAILS" -eq 0 ] && exit 0 || exit 1

@@ -535,7 +535,7 @@ const char* mv_ipc_ch_state_ja(uint32_t st) {
     case MV_IPC_CH_UNCONFIGURED:
       return "未設定";
     case MV_IPC_CH_DISABLED:
-      return "無効";
+      return "Leave"; /* 画面の表示名（FR-GUI-11、FR-CMP-11） */
     case MV_IPC_CH_REJECTED:
       return "SDP 拒否";
     case MV_IPC_CH_FAILED:

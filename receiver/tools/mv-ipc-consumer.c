@@ -43,7 +43,7 @@ enum tile {
   T_STARTING,    /* 受信部が初期化中（epoch=0） */
   T_DOWN,        /* 受信部が止まっている（heartbeat が古い） */
   T_UNCONF,      /* 未設定 */
-  T_DISABLED,    /* 無効 */
+  T_DISABLED,    /* 無効（表示は「Leave」） */
   T_REJECTED,    /* SDP 拒否 */
   T_FAILED,      /* 受信開始の失敗 */
   T_WAIT_FIRST,  /* 有効だが、まだ 1 枚も届いていない（黒＋「信号なし」） */
@@ -55,7 +55,7 @@ static const char* tile_key[T_COUNT] = {"none",     "starting", "producer_down",
                                         "disabled", "rejected", "failed",        "wait_first",
                                         "picture",  "nosignal"};
 static const char* tile_ja[T_COUNT] = {"共有メモリなし", "受信部の初期化中", "受信部停止",
-                                       "黒＋「未設定」", "黒＋「無効」",   "黒＋「信号なし」（SDP 拒否）",
+                                       "黒＋「未設定」", "黒＋「Leave」",  "黒＋「信号なし」（SDP 拒否）",
                                        "黒＋「信号なし」（受信開始の失敗）", "黒＋「信号なし」（未着）",
                                        "映像",           "黒＋「信号なし」（保持上限超過）"};
 

@@ -10,7 +10,7 @@
  *          （IF-AUD-05。0.12 と 0.125 はいずれも 125µs）
  *       ③ a=group:DUP で A系（PRIMARY）／B系（SECONDARY）を識別する
  *   - a=ts-refclk（GM 識別子・PTP ドメイン）は記録するだけで、受信可否の判断に用いない（FR-VID-08）
- *   - 対応範囲外のフォーマットは拒否し、理由を示す（FR-VID-03、IF-VID-01〜07、IF-AUD-01〜05。
+ *   - 対応範囲外のフォーマットは拒否し、理由を示す（FR-VID-03、IF-VID-01〜04・06・07、IF-AUD-01〜05。
  *     FR-CHK-16 のプリセット SDP 検証でも同じ関数を使う）
  *   - A系と B系で a=source-filter の source IP が異なる（付録F-1）。系統ごとに別々に保持する
  *   - 特定のアドレス・ポート・ラベル・PM・ptime を前提にしない（付録F の位置づけ）
@@ -153,6 +153,13 @@ struct mv_video_format {
   char tp[16], colorimetry[24], tcs[16];
 };
 
+/* 受け付ける映像フォーマット（IF-VID-01、IF-VID-02）。これ以外の SDP は拒否する */
+enum mv_vfmt {
+  MV_VFMT_OTHER = 0,
+  MV_VFMT_1080I5994, /* 1920x1080、interlace、exactframerate=30000/1001 */
+  MV_VFMT_1080P5994, /* 1920x1080、interlace なし、exactframerate=60000/1001 */
+};
+
 struct mv_audio_format {
   enum mv_audio_enc enc;
   uint32_t bits;     /* 16 / 24 */
@@ -208,6 +215,9 @@ int mv_sdp_get_stream(const struct mv_sdp* sdp, enum mv_media_kind kind, bool st
 /* ptime（ms）を最も近い有効なパケット化間隔（µs）に正規化する（IF-AUD-05）。
  * 有効な間隔から 25% を超えて離れていれば 0 */
 uint32_t mv_ptime_normalize_us(double ptime_ms);
+
+/* 映像フォーマットが、受け付ける 2 つのどちらに当たるか */
+enum mv_vfmt mv_video_format_id(const struct mv_video_format* f);
 
 /* 表示用 */
 const char* mv_pm_name(enum mv_pm pm);

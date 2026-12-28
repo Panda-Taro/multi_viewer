@@ -8,8 +8,11 @@
  *     コールバック → put
  *   - 監視（mv_rx_run を呼んだスレッド）: 100ms ごとに MTL のセッション統計を読み、系統ごとの受信状態
  *     （FR-GUI-11）を判定し、共有メモリの heartbeat と状態を更新する。状態の JSON（現在値）と
- *     統計の JSON Lines（履歴）を書く。系統の有効／無効の切り替え（セッションの作成・解放）も
- *     このスレッドだけが行う
+ *     統計の JSON Lines（履歴）を書く。素材の切り替えと系統の有効／無効の切り替え（セッションの
+ *     作成・解放）もこのスレッドだけが行う
+ *
+ * 操作の受け付け: 素材の設定と「有効に戻す」は、受信を止める前に mv_admit.h の判定（SDP の受理、
+ * 重複、59.94p の本数）を通す。拒否したら、受信中・Leave の系統には何も触れない。
  *
  * 系統ごとに独立している。ある系統の SDP の拒否・セッション作成の失敗・信号断は、他の系統の
  * 受信を止めない（FR-PTP-07 と同じ方針）。
@@ -39,12 +42,14 @@
 #include <st30_pipeline_api.h>
 #include <st_pipeline_api.h>
 
+#include "mv_admit.h"
 #include "mv_sch_info.h"
 
 #define MV_POLL_MS 100
 #define MV_BLOCK_TIMEOUT_NS (200ull * 1000ull * 1000ull)
 #define MV_FALLBACK_WAIT_NS (1500ull * 1000ull * 1000ull)
 #define MV_SCHED_MAX 16
+#define MV_SWITCH_LOG_MAX 16 /* 切り替えの所要時間を summary に残す件数 */
 #define NS_PER_MS 1000000ull
 #define NS_PER_S 1000000000ull
 /* MTL v26.09 の既定値（内部ヘッダ lib/src/st2110/st_header.h、lib/src/mt_main.c）。
@@ -103,6 +108,27 @@ struct astats {
   uint64_t ipc_published, ipc_split;
 };
 
+/* 最後に拒否した操作（受信を続けているときも残す） */
+struct reject_rec {
+  uint64_t count;
+  uint64_t t;                 /* CLOCK_MONOTONIC */
+  char at[40];                /* 時刻（ISO 8601） */
+  bool is_enable;             /* 有効に戻す操作（false なら素材の設定） */
+  enum mv_admit_kind kind;
+  char reason[MV_REASON_LEN];
+  char sdp_path[MV_PATH_LEN]; /* 拒否した素材 */
+};
+
+/* 受信中の切り替え・有効化の指示から、最初の 1 枚が届くまでの時間（FR-SRC-18）。
+ * 指示は監視スレッドが書き、到着は映像スレッドが書く（vch.mu で守る） */
+struct switch_rec {
+  uint64_t t_req;             /* 指示を受けた時刻 */
+  double first_ms;            /* 最初の 1 枚まで（-1=まだ） */
+  double complete_ms;         /* 欠けのない最初の 1 枚まで（-1=まだ） */
+  bool reported;
+  char sdp[96];
+};
+
 struct mv_rx;
 
 struct vch {
@@ -136,6 +162,10 @@ struct vch {
   int sessions;                  /* セッションを作った回数 */
   int mtl_sch;                   /* 載った MTL のスケジューラ（st20p_rx_get_sch_idx。無ければ -1） */
   int mtl_quota_mbs;             /* MTL がこの系統に数える帯域枠（Mbps。計算できなければ -1） */
+  struct reject_rec rej;
+  struct switch_rec sw[MV_SWITCH_LOG_MAX];
+  int n_sw;                      /* 記録した切り替えの数（mu で守る） */
+  uint64_t t_req;                /* 反映中の操作の指示を受けた時刻 */
 };
 
 struct ach {
@@ -170,12 +200,14 @@ struct ach {
   uint64_t dump_prev_frames, dump_prev_t;
   int sessions;
   int mtl_quota_mbs; /* MTL が音声に数える帯域枠（Mbps）。スケジューラ番号は MTL が公開していない */
+  struct reject_rec rej;
 };
 
 struct sched_item {
   double at_s;
   int ch;
   bool enable, done;
+  struct mv_rx_source* src; /* 素材の切り替え（NULL なら有効／無効の切り替え） */
 };
 
 struct mv_rx {
@@ -299,6 +331,7 @@ static void json_str(FILE* f, const char* s) {
 
 /* 出来事（状態の変化等）を画面と JSON Lines に記録する */
 static void ev(struct mv_rx* rx, const char* fmt, ...) __attribute__((format(printf, 2, 3)));
+static void switch_begin(struct vch* v, uint64_t t_req);
 static void ev(struct mv_rx* rx, const char* fmt, ...) {
   char msg[768];
   va_list ap;
@@ -589,6 +622,12 @@ static void video_account(struct vch* v, const struct mv_field* fd, bool publish
   }
   s->fields++;
   s->t_last = fd->arrival_mono_ns;
+  if (v->n_sw) {
+    struct switch_rec* w = &v->sw[v->n_sw - 1];
+    const double ms = ((double)fd->arrival_mono_ns - (double)w->t_req) / 1e6;
+    if (w->first_ms < 0) w->first_ms = ms;
+    if (w->complete_ms < 0 && fd->complete) w->complete_ms = ms;
+  }
   if (fd->second_field)
     s->second++;
   else
@@ -980,6 +1019,7 @@ static int video_apply(struct vch* v) {
         pthread_mutex_lock(&v->mu);
         v->s.have_last = false;
         pthread_mutex_unlock(&v->mu);
+        if (rx->running) switch_begin(v, v->t_req);
         if (rx->running && video_start(v) < 0) {
           video_deactivate(v);
           v->cstate = MV_IPC_CH_FAILED;
@@ -1092,30 +1132,150 @@ static int audio_apply(struct ach* a) {
   return ret;
 }
 
-int mv_rx_set_source(struct mv_rx* rx, int ch, const struct mv_rx_source* src) {
-  if (ch == MV_AUDIO_CH) {
-    rx->a.src = *src;
-    return audio_apply(&rx->a);
-  }
-  if (ch < 1 || ch > MV_VIDEO_CH_MAX) return -1;
-  rx->v[ch - 1].src = *src;
-  return video_apply(&rx->v[ch - 1]);
+/* ------------------------------------------------------------------------- */
+/* 操作の受け付け（監視スレッドだけが呼ぶ）                                     */
+/* ------------------------------------------------------------------------- */
+/* 今の時刻を ISO 8601 で書く（状態 JSON 用） */
+static void iso_now(char* buf, size_t len) {
+  const time_t tt = time(NULL);
+  struct tm tmv;
+  buf[0] = '\0';
+  if (localtime_r(&tt, &tmv)) strftime(buf, len, "%Y-%m-%dT%H:%M:%S%z", &tmv);
 }
 
-int mv_rx_set_enabled(struct mv_rx* rx, int ch, bool on) {
-  if (ch == MV_AUDIO_CH) {
-    rx->a.src.enabled = on;
-    return audio_apply(&rx->a);
+/* 素材 src を、有効／無効を enabled として系統 ch に設定してよいかを判定する。受信には触れない */
+static enum mv_admit_action admit(const struct mv_rx* rx, int ch, const struct mv_rx_source* src,
+                                  bool enabled, enum mv_admit_kind* kind, char* why, size_t whylen) {
+  struct mv_admit_ch cur[MV_VIDEO_CH_MAX];
+  for (int c = 0; c < MV_VIDEO_CH_MAX; c++)
+    cur[c] = (struct mv_admit_ch){.state = rx->v[c].cstate, .st = &rx->v[c].st};
+  struct mv_admit_req req = {.configured = src->configured,
+                             .enabled = enabled,
+                             .accepted = src->accepted,
+                             .sdp_reason = src->reason,
+                             .st = &src->st};
+  char legs[512], note[256];
+  int mask;
+  if (src->configured && src->accepted &&
+      mv_rx_plan_legs(&rx->cfg, &src->st, &mask, legs, sizeof(legs), note, sizeof(note)) < 0)
+    req.legs_reason = legs;
+  const enum mv_ipc_ch_state prev = ch == MV_AUDIO_CH ? rx->a.cstate : rx->v[ch - 1].cstate;
+  return mv_admit_decide(cur, ch, prev, &req, kind, why, whylen);
+}
+
+/* 拒否した操作を記録する。action が SHOW_REJECTED なら、系統の状態も「SDP 拒否」にする */
+static void reject(struct mv_rx* rx, int ch, bool is_enable, enum mv_admit_action action,
+                   enum mv_admit_kind kind, const char* why, const char* sdp_path) {
+  const bool audio = ch == MV_AUDIO_CH;
+  struct vch* v = audio ? NULL : &rx->v[ch - 1];
+  struct reject_rec* r = audio ? &rx->a.rej : &v->rej;
+  const char* label = audio ? "音声" : v->label;
+  r->count++;
+  r->t = now_ns();
+  iso_now(r->at, sizeof(r->at));
+  r->is_enable = is_enable;
+  r->kind = kind;
+  snprintf(r->reason, sizeof(r->reason), "%s", why);
+  snprintf(r->sdp_path, sizeof(r->sdp_path), "%s", sdp_path);
+  rx->status_dirty = true;
+  if (action == MV_ADMIT_SHOW_REJECTED) {
+    if (audio) {
+      rx->a.cstate = MV_IPC_CH_REJECTED;
+      snprintf(rx->a.reason, sizeof(rx->a.reason), "%s", why);
+      audio_publish_state(&rx->a);
+    } else {
+      v->cstate = MV_IPC_CH_REJECTED;
+      snprintf(v->reason, sizeof(v->reason), "%s", why);
+      video_publish_state(v);
+    }
+    ev(rx, "%s: %s（%s）← %s。他の系統の受信は続ける", label, mv_ipc_ch_state_ja(MV_IPC_CH_REJECTED), why,
+       base_name(sdp_path));
+    return;
   }
-  if (ch < 1 || ch > MV_VIDEO_CH_MAX) return -1;
-  rx->v[ch - 1].src.enabled = on;
-  return video_apply(&rx->v[ch - 1]);
+  const bool active = (audio ? rx->a.cstate : v->cstate) == MV_IPC_CH_ACTIVE;
+  ev(rx, "%s: %sを拒否した（%s）← %s。%s", label, is_enable ? "有効化" : "素材の設定", why,
+     base_name(sdp_path), active ? "それまでの受信を続ける" : "Leave のままとする");
+}
+
+/* 受信中に受け付けた操作の、最初の 1 枚までの時間を測り始める（映像スレッドは止まっている） */
+static void switch_begin(struct vch* v, uint64_t t_req) {
+  pthread_mutex_lock(&v->mu);
+  if (v->n_sw < MV_SWITCH_LOG_MAX) {
+    struct switch_rec* w = &v->sw[v->n_sw++];
+    *w = (struct switch_rec){.t_req = t_req, .first_ms = -1, .complete_ms = -1};
+    snprintf(w->sdp, sizeof(w->sdp), "%s", base_name(v->src.sdp_path));
+  }
+  pthread_mutex_unlock(&v->mu);
+}
+
+static enum mv_rx_ret apply_result(struct mv_rx* rx, int ch, int ret, char* why, size_t whylen) {
+  const char* reason = ch == MV_AUDIO_CH ? rx->a.reason : rx->v[ch - 1].reason;
+  if (ret < 0 && why && whylen) snprintf(why, whylen, "%s", reason);
+  return ret < 0 ? MV_RX_FAILED : (ret == 0 ? MV_RX_OK : MV_RX_INACTIVE);
+}
+
+/* 判定 → 拒否の記録、または反映。src は新しい素材、または（有効／無効の切り替えなら）今の素材 */
+static enum mv_rx_ret operate(struct mv_rx* rx, int ch, const struct mv_rx_source* src, bool enabled,
+                              bool is_enable, char* why, size_t whylen) {
+  const uint64_t t_req = now_ns();
+  enum mv_admit_kind kind = MV_ADMIT_NONE;
+  char msg[MV_REASON_LEN] = "";
+  enum mv_admit_action action = MV_ADMIT_APPLY;
+  if (why && whylen) why[0] = '\0';
+  /* 無効にする操作は判定しない（いつでもできる） */
+  if (!is_enable || enabled) action = admit(rx, ch, src, enabled, &kind, msg, sizeof(msg));
+  struct mv_rx_source* cur = ch == MV_AUDIO_CH ? &rx->a.src : &rx->v[ch - 1].src;
+  if (action == MV_ADMIT_KEEP) {
+    reject(rx, ch, is_enable, action, kind, msg, src->sdp_path);
+    if (why && whylen) snprintf(why, whylen, "%s", msg);
+    return MV_RX_REJECTED;
+  }
+  if (cur != src) *cur = *src;
+  cur->enabled = enabled;
+  if (action == MV_ADMIT_SHOW_REJECTED) {
+    reject(rx, ch, is_enable, action, kind, msg, cur->sdp_path);
+    if (why && whylen) snprintf(why, whylen, "%s", msg);
+    return MV_RX_REJECTED;
+  }
+  if (ch == MV_AUDIO_CH) return apply_result(rx, ch, audio_apply(&rx->a), why, whylen);
+  rx->v[ch - 1].t_req = t_req;
+  return apply_result(rx, ch, video_apply(&rx->v[ch - 1]), why, whylen);
+}
+
+enum mv_rx_ret mv_rx_set_source(struct mv_rx* rx, int ch, const struct mv_rx_source* src, char* why,
+                                size_t whylen) {
+  if (ch < 0 || ch > MV_VIDEO_CH_MAX) {
+    if (why && whylen) snprintf(why, whylen, "系統番号 %d は不正", ch);
+    return MV_RX_FAILED;
+  }
+  return operate(rx, ch, src, src->enabled, false, why, whylen);
+}
+
+enum mv_rx_ret mv_rx_set_enabled(struct mv_rx* rx, int ch, bool on, char* why, size_t whylen) {
+  if (ch < 0 || ch > MV_VIDEO_CH_MAX) {
+    if (why && whylen) snprintf(why, whylen, "系統番号 %d は不正", ch);
+    return MV_RX_FAILED;
+  }
+  return operate(rx, ch, ch == MV_AUDIO_CH ? &rx->a.src : &rx->v[ch - 1].src, on, true, why, whylen);
+}
+
+static int schedule_add(struct mv_rx* rx, double at_s, int ch, bool enable, struct mv_rx_source* src) {
+  if (rx->n_sched >= MV_SCHED_MAX || ch < 0 || ch > MV_VIDEO_CH_MAX || !(at_s >= 0)) return -1;
+  rx->sched[rx->n_sched++] = (struct sched_item){at_s, ch, enable, false, src};
+  return 0;
 }
 
 int mv_rx_schedule(struct mv_rx* rx, double at_s, int ch, bool enable) {
-  if (rx->n_sched >= MV_SCHED_MAX || ch < 0 || ch > MV_VIDEO_CH_MAX || !(at_s >= 0)) return -1;
-  rx->sched[rx->n_sched++] = (struct sched_item){at_s, ch, enable, false};
-  return 0;
+  return schedule_add(rx, at_s, ch, enable, NULL);
+}
+
+int mv_rx_schedule_source(struct mv_rx* rx, double at_s, int ch, const struct mv_rx_source* src) {
+  struct mv_rx_source* s = malloc(sizeof(*s));
+  if (!s) return -1;
+  *s = *src;
+  if (schedule_add(rx, at_s, ch, true, s) == 0) return 0;
+  free(s);
+  return -1;
 }
 
 /* ------------------------------------------------------------------------- */
@@ -1213,6 +1373,24 @@ static void audio_fallback_check(struct mv_rx* rx, uint64_t now) {
   rx->status_dirty = true;
 }
 
+/* 切り替えの後、最初の 1 枚が届いたらログに出す */
+static void report_switch(struct mv_rx* rx) {
+  for (int c = 0; c < MV_VIDEO_CH_MAX; c++) {
+    struct vch* v = &rx->v[c];
+    struct switch_rec w = {0};
+    pthread_mutex_lock(&v->mu);
+    const bool done = v->n_sw && !v->sw[v->n_sw - 1].reported && v->sw[v->n_sw - 1].complete_ms >= 0;
+    if (done) {
+      v->sw[v->n_sw - 1].reported = true;
+      w = v->sw[v->n_sw - 1];
+    }
+    pthread_mutex_unlock(&v->mu);
+    if (done)
+      ev(rx, "%s: 指示から最初の 1 枚まで %.1f ms、欠けのない最初の 1 枚まで %.1f ms（%s。目標 1 秒以内、FR-SRC-18）",
+         v->label, w.first_ms, w.complete_ms, w.sdp);
+  }
+}
+
 static void run_schedule(struct mv_rx* rx, uint64_t now) {
   const double el = rel_s(rx, now);
   for (int i = 0; i < rx->n_sched; i++) {
@@ -1224,9 +1402,14 @@ static void run_schedule(struct mv_rx* rx, uint64_t now) {
       snprintf(who, sizeof(who), "映像 系統%d", s->ch);
     else
       snprintf(who, sizeof(who), "音声");
-    ev(rx, "予定: %s を%sにする（検証用の --%s-at）", who, s->enable ? "有効" : "無効",
-       s->enable ? "enable" : "disable");
-    mv_rx_set_enabled(rx, s->ch, s->enable);
+    if (s->src) {
+      ev(rx, "予定: %s の素材を %s に切り替える（検証用の --switch-at）", who, base_name(s->src->sdp_path));
+      mv_rx_set_source(rx, s->ch, s->src, NULL, 0);
+    } else {
+      ev(rx, "予定: %s を%sにする（検証用の --%s-at）", who, s->enable ? "有効" : "無効",
+         s->enable ? "enable" : "disable");
+      mv_rx_set_enabled(rx, s->ch, s->enable, NULL, 0);
+    }
   }
 }
 
@@ -1486,6 +1669,21 @@ static void json_legs_sdp(FILE* j, const struct mv_stream* st) {
   fprintf(j, "}");
 }
 
+/* 最後に拒否した操作。受信や Leave を続けているときも出す（state・reason は今の状態を表す） */
+static void json_rejection(FILE* j, const struct mv_rx* rx, const struct reject_rec* r) {
+  if (!r->count) {
+    fprintf(j, ",\"last_rejection\":null");
+    return;
+  }
+  fprintf(j, ",\"last_rejection\":{\"at\":\"%s\",\"t\":%.3f,\"operation\":\"%s\",\"kind\":\"%s\",\"reason\":",
+          r->at, r->t > rx->t0 ? rel_s(rx, r->t) : 0.0, r->is_enable ? "enable" : "set_source",
+          mv_admit_kind_key(r->kind));
+  json_str(j, r->reason);
+  fprintf(j, ",\"sdp_file\":");
+  json_str(j, r->sdp_path);
+  fprintf(j, ",\"count\":%" PRIu64 "}", r->count);
+}
+
 static void status_video(FILE* j, struct mv_rx* rx, struct vch* v, uint64_t now) {
   pthread_mutex_lock(&v->mu);
   struct vstats s = v->s;
@@ -1502,6 +1700,7 @@ static void status_video(FILE* j, struct mv_rx* rx, struct vch* v, uint64_t now)
     json_str(j, v->reason);
   else
     fprintf(j, "null");
+  json_rejection(j, rx, &v->rej);
   fprintf(j, ",\"sdp\":");
   if (!v->src.configured) {
     fprintf(j, "null");
@@ -1587,6 +1786,7 @@ static void status_audio(FILE* j, struct mv_rx* rx, uint64_t now) {
     json_str(j, a->reason);
   else
     fprintf(j, "null");
+  json_rejection(j, rx, &a->rej);
   fprintf(j, ",\"sdp\":");
   if (!a->src.configured) {
     fprintf(j, "null");
@@ -1675,10 +1875,8 @@ static void write_status(struct mv_rx* rx, uint64_t now, bool running) {
       fprintf(stderr, "状態の JSON を書けません: %s（%s）\n", tmp, strerror(errno));
     return;
   }
-  char ts[64] = "";
-  const time_t tt = time(NULL);
-  struct tm tmv;
-  if (localtime_r(&tt, &tmv)) strftime(ts, sizeof(ts), "%Y-%m-%dT%H:%M:%S%z", &tmv);
+  char ts[64];
+  iso_now(ts, sizeof(ts));
   fprintf(j,
           "{\"schema\":\"multiviewer.receiver.status\",\"version\":1,\"running\":%s,\"pid\":%d,"
           "\"epoch\":\"%016" PRIx64 "\",\"updated_at\":\"%s\",\"updated_mono_ns\":%" PRIu64
@@ -1709,6 +1907,13 @@ static void write_status(struct mv_rx* rx, uint64_t now, bool running) {
 /* ------------------------------------------------------------------------- */
 /* 終了時の key=value（検証スクリプトが読む）                                   */
 /* ------------------------------------------------------------------------- */
+static void summary_rejection(FILE* f, const char* k, const struct reject_rec* r) {
+  fprintf(f, "%s.rejections=%" PRIu64 "\n", k, r->count);
+  if (r->count)
+    fprintf(f, "%s.last_rejection.kind=%s\n%s.last_rejection.reason=%s\n", k, mv_admit_kind_key(r->kind),
+            k, r->reason);
+}
+
 static void summary_video(FILE* f, struct vch* v) {
   char k[16]; /* キーの接頭辞 videoN（N は系統番号。FR-VID-06） */
   snprintf(k, sizeof(k), "video%d", v->ch);
@@ -1721,6 +1926,7 @@ static void summary_video(FILE* f, struct vch* v) {
         fprintf(f, "%s.sdp.%s.udp_port=%u\n", k, leg_key(l), v->src.st.leg[l].udp_port);
   }
   if (v->reason[0]) fprintf(f, "%s.reason=%s\n", k, v->reason);
+  summary_rejection(f, k, &v->rej);
   fprintf(f, "%s.sessions=%d\n", k, v->sessions);
   if (!v->sessions) return;
   pthread_mutex_lock(&v->mu);
@@ -1766,6 +1972,11 @@ static void summary_video(FILE* f, struct vch* v) {
           s.ipc_published ? (double)s.copy_ns_sum / (double)s.ipc_published / 1e6 : 0.0, k,
           (double)s.copy_ns_max / 1e6);
   fprintf(f, "%s.mtl.sch=%d\n%s.mtl.quota_mbs=%d\n", k, v->mtl_sch, k, v->mtl_quota_mbs);
+  /* 受信中の切り替え・有効化ごとの、指示から最初の 1 枚までの時間（FR-SRC-18） */
+  fprintf(f, "%s.switches=%d\n", k, v->n_sw);
+  for (int i = 0; i < v->n_sw; i++)
+    fprintf(f, "%s.switch%d.sdp=%s\n%s.switch%d.first_ms=%.1f\n%s.switch%d.complete_ms=%.1f\n", k, i + 1,
+            v->sw[i].sdp, k, i + 1, v->sw[i].first_ms, k, i + 1, v->sw[i].complete_ms);
 }
 
 static void summary_audio(FILE* f, struct ach* a) {
@@ -1773,6 +1984,7 @@ static void summary_audio(FILE* f, struct ach* a) {
   fprintf(f, "audio.enabled=%d\n", a->src.configured && a->src.enabled ? 1 : 0);
   if (a->src.configured) fprintf(f, "audio.sdp=%s\n", a->src.sdp_path);
   if (a->reason[0]) fprintf(f, "audio.reason=%s\n", a->reason);
+  summary_rejection(f, "audio", &a->rej);
   fprintf(f, "audio.sessions=%d\n", a->sessions);
   if (!a->sessions) return;
   pthread_mutex_lock(&a->mu);
@@ -2123,6 +2335,7 @@ int mv_rx_run(struct mv_rx* rx, volatile sig_atomic_t* stop) {
     poll_streams(rx, now);
     audio_fallback_check(rx, now);
     run_schedule(rx, now);
+    report_switch(rx);
     if (rx->sch_report_at && now >= rx->sch_report_at) {
       rx->sch_report_at = 0;
       sch_report(rx);
@@ -2187,6 +2400,7 @@ void mv_rx_destroy(struct mv_rx* rx) {
     mv_ipc_close(&rx->a.ipc, rx->cfg.ipc_unlink);
   }
   if (rx->json) fclose(rx->json);
+  for (int i = 0; i < rx->n_sched; i++) free(rx->sched[i].src);
   free(rx->a.buf);
   free(rx->a.blk);
   pthread_mutex_destroy(&rx->a.mu);

@@ -108,7 +108,7 @@ struct mv_rx_config {
    * そのまま渡す。0 で MTL の既定（1080p59.94 10bit の帯域 × 12 ＝ 31,068 Mbps。映像 4 系統と
    * 音声がすべて 1 つのスケジューラに載る）。
    * 0 以外を指定すると、セッションの枠は「映像の帯域 × ポート数」（1080i59.94 10bit なら
-   * 1,294 Mbps × ポート数）、音声は「帯域枠 / 1000」になり、MTL は系統を作る順（系統1〜4、音声）に、
+   * 1,294 Mbps、1080p59.94 10bit なら 2,589 Mbps × ポート数）、音声は「帯域枠 / 1000」になり、MTL は系統を作る順（系統1〜4、音声）に、
    * 枠の合計が帯域枠を超えない既存のスケジューラへ、無ければ新しいスケジューラへ載せる
    * （lib/src/mt_sch.c の mt_sch_get_by_socket、st_rx_video_session.c の st20_rx_create_with_mask）。
    * スケジューラ 1 つは lcore 1 つ（CPU 1 つ）をビジーポーリングで占有する */
@@ -136,6 +136,14 @@ struct mv_rx_config {
   int status_interval_ms;                /* 定期の書き換え間隔（状態が変わったときは即時） */
 };
 
+/* mv_rx_set_source・mv_rx_set_enabled の結果。拒否と、セッションの作成の失敗を区別する */
+enum mv_rx_ret {
+  MV_RX_FAILED = -1,  /* 受け付けたが、受信セッションの作成に失敗した（状態「受信開始の失敗」） */
+  MV_RX_OK = 0,       /* 受信セッションがある */
+  MV_RX_INACTIVE = 1, /* 反映した。未設定または無効なので受信しない */
+  MV_RX_REJECTED = 2, /* 拒否した（SDP、重複、59.94p の本数等。mv_admit.h） */
+};
+
 /* 系統の入力（SDP と有効／無効）。main が SDP を読んで作る */
 struct mv_rx_source {
   bool configured;              /* SDP が与えられた（false なら「未設定」） */
@@ -157,14 +165,23 @@ int mv_rx_plan_legs(const struct mv_rx_config* cfg, const struct mv_stream* st, 
  * 戻り値: 0=成功／-1=失敗（MTL の初期化・共有メモリの作成。理由は stderr） */
 int mv_rx_create(const struct mv_rx_config* cfg, struct mv_rx** out);
 /* 系統の入力を設定する（ch=1〜4 映像、ch=0 音声）。有効かつ受理済みならセッションを作る。
- * 失敗はその系統だけの失敗として記録し（状態「受信開始の失敗」）、他の系統には影響しない。
+ * 先に受け付けるかを判定し（mv_admit.h: SDP の受理、重複、59.94p の本数）、通ったときだけ今の受信を
+ * 止めて切り替える。拒否したときは、
+ *   - 受信中・無効（Leave）の系統: それまでの受信（または Leave）と割り当てを何も変えずに続ける
+ *   - それ以外（起動時、未設定、拒否、失敗）: 状態を「SDP 拒否」とし、理由を残す
+ * どちらの場合も、拒否の理由と時刻を状態 JSON の last_rejection に残す。
+ * 受け付けた後のセッションの作成の失敗は「受信開始の失敗」とし、前の素材には戻さない。
+ * 拒否も失敗もその系統だけのもので、他の系統には影響しない。
  * mv_rx_run の前、または mv_rx_run を動かしているスレッド（予定の処理）から呼ぶこと。
- * 戻り値: 0=受信できる状態になった／1=未設定・無効・拒否／-1=セッションの作成に失敗 */
-int mv_rx_set_source(struct mv_rx* rx, int ch, const struct mv_rx_source* src);
-/* 有効／無効の切り替え（NMOS の activate／deactivate の接続点。呼べる場所は mv_rx_set_source と同じ） */
-int mv_rx_set_enabled(struct mv_rx* rx, int ch, bool on);
-/* 検証用の予定: 受信開始から at_s 秒で系統を有効／無効にする（最大 16 件） */
+ * why（NULL 可）には、拒否・失敗のときに理由を入れる（それ以外は空） */
+enum mv_rx_ret mv_rx_set_source(struct mv_rx* rx, int ch, const struct mv_rx_source* src, char* why,
+                                size_t whylen);
+/* 有効／無効の切り替え（NMOS の activate／deactivate の接続点。呼べる場所は mv_rx_set_source と同じ）。
+ * 有効に戻すときも同じ判定をする。無効の系統を有効に戻すのを拒否したときは、無効のままにする */
+enum mv_rx_ret mv_rx_set_enabled(struct mv_rx* rx, int ch, bool on, char* why, size_t whylen);
+/* 検証用の予定: 受信開始から at_s 秒で系統を有効／無効にする／素材を src に切り替える（合わせて最大 16 件） */
 int mv_rx_schedule(struct mv_rx* rx, double at_s, int ch, bool enable);
+int mv_rx_schedule_source(struct mv_rx* rx, double at_s, int ch, const struct mv_rx_source* src);
 void mv_rx_set_field_cb(struct mv_rx* rx, mv_field_cb cb, void* user);
 void mv_rx_set_audio_cb(struct mv_rx* rx, mv_audio_cb cb, void* user);
 /* 受信を始め、*stop が立つか duration_s が過ぎるまで戻らない */

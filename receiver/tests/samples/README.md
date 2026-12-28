@@ -23,9 +23,7 @@
 | `ok-video-mid-swapped.sdp` | `a=group:DUP SECONDARY PRIMARY` で m= も SECONDARY が先。PRIMARY が A 系になる |
 | `ok-video-mid-order-only.sdp` | mid が `1`／`2`。行の並びで A／B を決める |
 | `ok-video-no-pm.sdp` | PM が無い（警告のみ） |
-| `ok-video-1080p2997.sdp` | 1080p29.97 |
-| `ok-video-720p5994.sdp` | 720p59.94 |
-| `ok-video-1080i50.sdp` | 1080i50（`exactframerate=25` → 50 フィールド/秒） |
+| `ok-video-1080p5994.sdp` | 1080/59.94p（`IF-VID-01`。出力 59.94fps、1 枚 1,080 ライン） |
 | `ok-video-no-source-filter.sdp` | マルチキャストで source-filter が無い（通常は警告、`--strict-sdp` で拒否） |
 | `ok-video-single-leg.sdp` | `a=group:DUP` が無い（A 系のみ） |
 | `ok-audio-ptime1.sdp` | `ptime:1` |
@@ -37,7 +35,9 @@
 
 | ファイル | 拒否の理由 |
 |---|---|
-| `ng-video-1080p5994.sdp` | 1080p59.94（帯域の上限超過、`IF-VID-05`） |
+| `ng-video-1080p2997.sdp` | 1080p29.97（1080/59.94i と 1080/59.94p 以外、`IF-VID-02`） |
+| `ng-video-720p5994.sdp` | 720p59.94（同上） |
+| `ng-video-1080i50.sdp` | 1080i50（同上） |
 | `ng-video-rgb.sdp` | RGB（`IF-VID-03`） |
 | `ng-video-pm-unknown.sdp` | 未知の PM（`IF-VID-06`） |
 | `ng-video-segmented.sdp` | PsF（segmented、`OUT-23`） |
@@ -64,6 +64,14 @@
 | `lb-video-gpm-refclk127.sdp` | 1080i59.94 GPM、ドメイン127（GM 全ゼロ） | 20200／20300 | 2 |
 | `lb-video-ch3-bpm-refclk0.sdp` | 1080i59.94 BPM、ドメイン0 | 20400／20500 | 3 |
 | `lb-video-ch4-gpm-refclk1.sdp` | 1080i59.94 GPM、ドメイン1、`a=recvonly` | 20600／20700 | 4 |
+
+ステップ1e（試験 U）では、1080/59.94p の 3 本も使います。
+
+| ファイル | 内容 | ポート（A／B） | 1e での使い方 |
+|---|---|---|---|
+| `lb-video-p1-1080p5994-bpm.sdp` | 1080/59.94p BPM、ドメイン1 | 20800／20900 | 1 本目 |
+| `lb-video-p2-1080p5994-gpm.sdp` | 1080/59.94p GPM | 21000／21100 | 2 本目 |
+| `lb-video-p3-1080p5994-gpm.sdp` | 1080/59.94p GPM | 21200／21300 | 3 本目。拒否されることの確認だけに使い、送信しない |
 
 音声:
 

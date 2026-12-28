@@ -180,15 +180,18 @@ static void test_variants(void) {
   CHECK(any_contains(r->v.note, r->v.n_note, "並び"), "並びで決めた旨の補足");
   r = load("ok-video-no-pm.sdp", MV_MEDIA_VIDEO, false);
   CHECK(r->ret == 0 && r->st.video.pm == MV_PM_NONE && r->v.n_warn >= 1, "PM なしは警告のみ");
-  r = load("ok-video-1080p2997.sdp", MV_MEDIA_VIDEO, false);
-  CHECK(r->ret == 0 && r->st.video.out_rate == MV_RATE_29_97 && r->st.video.field_height == 1080,
-        "1080p29.97");
-  r = load("ok-video-720p5994.sdp", MV_MEDIA_VIDEO, false);
-  CHECK(r->ret == 0 && r->st.video.out_rate == MV_RATE_59_94 && r->st.video.field_height == 720,
-        "720p59.94");
-  r = load("ok-video-1080i50.sdp", MV_MEDIA_VIDEO, false);
-  CHECK(r->ret == 0 && r->st.video.out_rate == MV_RATE_50 && r->st.video.field_height == 540,
-        "1080i50 は 50 フィールド/秒");
+  /* 1080/59.94p（IF-VID-07）。出力のレートは exactframerate のまま、1 枚は 1080 ライン */
+  r = load("ok-video-1080p5994.sdp", MV_MEDIA_VIDEO, false);
+  CHECK(r->ret == 0, "1080p59.94 が受理されない");
+  if (r->ret) dump_verdict(r);
+  CHECK(r->st.video.out_rate == MV_RATE_59_94 && r->st.video.out_rate_hz > 59.93 &&
+            r->st.video.out_rate_hz < 59.95,
+        "1080p59.94 の出力レート %.4f", r->st.video.out_rate_hz);
+  CHECK(!r->st.video.interlace && r->st.video.field_height == 1080, "1080p59.94 の 1 枚は 1080 ライン（%u）",
+        r->st.video.field_height);
+  CHECK(mv_video_format_id(&r->st.video) == MV_VFMT_1080P5994, "1080p59.94 の判別");
+  r = load("appf-fa1616-video.sdp", MV_MEDIA_VIDEO, false);
+  CHECK(mv_video_format_id(&r->st.video) == MV_VFMT_1080I5994, "1080i59.94 の判別");
   r = load("ok-video-no-source-filter.sdp", MV_MEDIA_VIDEO, false);
   CHECK(r->ret == 0 && r->v.n_warn >= 1, "source-filter なしは通常は警告のみ");
   r = load("ok-video-no-source-filter.sdp", MV_MEDIA_VIDEO, true);
@@ -215,7 +218,9 @@ static void test_rejects(void) {
     enum mv_media_kind kind;
     const char* reason; /* 理由に含まれるべき文字列 */
   } t[] = {
-      {"ng-video-1080p5994.sdp", MV_MEDIA_VIDEO, "IF-VID-05"},
+      {"ng-video-1080p2997.sdp", MV_MEDIA_VIDEO, "IF-VID-02"},
+      {"ng-video-720p5994.sdp", MV_MEDIA_VIDEO, "IF-VID-02"},
+      {"ng-video-1080i50.sdp", MV_MEDIA_VIDEO, "IF-VID-02"},
       {"ng-video-rgb.sdp", MV_MEDIA_VIDEO, "IF-VID-03"},
       {"ng-video-pm-unknown.sdp", MV_MEDIA_VIDEO, "IF-VID-06"},
       {"ng-video-segmented.sdp", MV_MEDIA_VIDEO, "segmented"},
@@ -236,6 +241,39 @@ static void test_rejects(void) {
     CHECK(r->v.n_err >= 1 && any_contains(r->v.err, r->v.n_err, t[i].reason),
           "%s の理由に「%s」が無い", t[i].file, t[i].reason);
     if (r->ret == -1 && r->v.n_err) printf("    %s → %s\n", t[i].file, r->v.err[0]);
+  }
+}
+
+/* 解像度・走査方式・フレームレートの組み合わせ（IF-VID-01、IF-VID-02）。理由は途中で切れないこと */
+static void test_formats(void) {
+  printf("[3b] 受け付ける 2 つのフォーマット（IF-VID-02）\n");
+  static const struct {
+    int w, h;
+    bool i;
+    const char* rate;
+    bool ok;
+  } t[] = {{1920, 1080, true, "30000/1001", true},   {1920, 1080, false, "60000/1001", true},
+           {1920, 1080, true, "60000/1001", false},  {1920, 1080, false, "30000/1001", false},
+           {1920, 1080, true, "30", false},          {1920, 1080, false, "60", false},
+           {1920, 1080, true, "25", false},          {1920, 1080, false, "50", false},
+           {1920, 1080, false, "24000/1001", false}, {1280, 720, false, "60000/1001", false},
+           {3840, 2160, false, "60000/1001", false}, {1920, 540, true, "30000/1001", false},
+           {1920, 1080, false, "77/3", false}};
+  for (size_t k = 0; k < sizeof(t) / sizeof(t[0]); k++) {
+    char s[640];
+    snprintf(s, sizeof(s),
+             "v=0\ns=fmt\nt=0 0\nm=video 50020 RTP/AVP 96\nc=IN IP4 239.1.1.1/64\n"
+             "a=source-filter: incl IN IP4 239.1.1.1 192.0.2.1\na=rtpmap:96 raw/90000\n"
+             "a=fmtp:96 sampling=YCbCr-4:2:2; width=%d; height=%d; exactframerate=%s; depth=10; "
+             "TCS=SDR; PM=2110GPM%s\n",
+             t[k].w, t[k].h, t[k].rate, t[k].i ? "; interlace" : "");
+    struct res* r = parse_text(s, MV_MEDIA_VIDEO);
+    CHECK((r->ret == 0) == t[k].ok, "%dx%d%s %s", t[k].w, t[k].h, t[k].i ? "i" : "p", t[k].rate);
+    if (!t[k].ok)
+      CHECK(r->v.n_err == 1 && strstr(r->v.err[0], "1080/59.94i") && strstr(r->v.err[0], "1080/59.94p") &&
+                strstr(r->v.err[0], "IF-VID-02）"),
+            "拒否の理由は 1 つで、受け付ける形式を示す: %s", r->v.n_err ? r->v.err[0] : "なし");
+    CHECK(!any_contains(r->v.note, r->v.n_note, "FR-VID-04"), "廃止した FR-VID-04 を参照しない");
   }
 }
 
@@ -261,6 +299,21 @@ static void test_loopback(void) {
             r->st.leg[1].udp_port == 20700 && !strcmp(r->st.direction, "recvonly"),
         "lb 系統4（GPM、20600／20700、recvonly）");
   if (r->ret) dump_verdict(r);
+  /* 1080/59.94p の 3 本。宛先ポートは、ほかの lb-video-* と重ならない */
+  static const struct {
+    const char* f;
+    unsigned port;
+    enum mv_pm pm;
+  } p[] = {{"lb-video-p1-1080p5994-bpm.sdp", 20800, MV_PM_BPM},
+           {"lb-video-p2-1080p5994-gpm.sdp", 21000, MV_PM_GPM},
+           {"lb-video-p3-1080p5994-gpm.sdp", 21200, MV_PM_GPM}};
+  for (size_t i = 0; i < sizeof(p) / sizeof(p[0]); i++) {
+    r = load(p[i].f, MV_MEDIA_VIDEO, true);
+    CHECK(r->ret == 0 && mv_video_format_id(&r->st.video) == MV_VFMT_1080P5994 && r->st.video.pm == p[i].pm &&
+              r->st.n_legs == 2 && r->st.leg[0].udp_port == p[i].port && r->st.leg[1].udp_port == p[i].port + 100,
+          "%s", p[i].f);
+    if (r->ret) dump_verdict(r);
+  }
   static const struct {
     const char* f;
     unsigned port, us;
@@ -322,6 +375,7 @@ int main(int argc, char** argv) {
   test_appendix_f();
   test_variants();
   test_rejects();
+  test_formats();
   test_loopback();
   test_ptime_table();
   test_text();

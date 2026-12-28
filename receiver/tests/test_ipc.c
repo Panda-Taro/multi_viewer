@@ -387,10 +387,17 @@ static void test_stress(void) {
   mv_ipc_close(&g_sw, true);
 }
 
+/* 状態の名前。英字のキーは状態 JSON と検証スクリプトが使う */
+static void test_state_names(void) {
+  CHECK(!strcmp(mv_ipc_ch_state_ja(MV_IPC_CH_DISABLED), "Leave"), "無効の表示名は Leave（FR-GUI-11）");
+  CHECK(!strcmp(mv_ipc_ch_state_key(MV_IPC_CH_DISABLED), "disabled"), "英字のキーは disabled のまま");
+}
+
 int main(void) {
   snprintf(g_prefix, sizeof(g_prefix), "mvtest-%d", (int)getpid());
   atexit(cleanup);
   test_names();
+  test_state_names();
   test_video_basic();
   test_audio();
   test_stress();

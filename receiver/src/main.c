@@ -44,6 +44,7 @@ struct sched_opt {
   double at;
   int ch;
   bool enable;
+  char sdp[MV_PATH_LEN]; /* --switch-at の SDP（"" なら有効／無効の切り替え） */
 };
 
 struct opts {
@@ -126,9 +127,11 @@ static void usage(FILE* o) {
           "    --video-framebuffers N  映像の受信バッファ数（既定 3）\n"
           "  MTL のスケジューラ（ステップ1c。付録Bの「早期に決めるべき事項」7）\n"
           "    --data-quota-mbs-per-sch MBPS  スケジューラ 1 つあたりの帯域枠（既定 0＝MTL の既定。全系統が\n"
-          "                            1 つに載る）。1080i59.94 10bit の映像は 1 系統 1294 Mbps × ポート数、\n"
+          "                            1 つに載る）。映像 1 系統は 1080/59.94i が 1294、1080/59.94p が\n"
+          "                            2589 Mbps（どちらも × ポート数。10bit）、\n"
           "                            音声は 帯域枠/1000 として、作る順（系統1〜4、音声）に詰めて載る。\n"
-          "                            例: 1 ポートで 2 系統ずつ＝2600、1 系統ずつ＝1300（2 ポートなら倍）\n"
+          "                            例: 1 ポートの 59.94i を 2 系統ずつ＝2600、1 系統ずつ＝1300\n"
+          "                            （2 ポートなら倍。59.94p が混ざる場合は README を参照）\n"
           "    --lcores LIST           MTL に渡す lcore（例 1,2。既定は MTL に任せる）。スケジューラは\n"
           "                            指定した CPU のうち 0 以外を小さい順に使う。lcore を使う MTL の\n"
           "                            プロセスが他にあるときは指定しない（mv_rx.h の説明を参照）\n"
@@ -137,6 +140,8 @@ static void usage(FILE* o) {
           "  検証用\n"
           "    --disable-at CH:SEC     受信開始から SEC 秒で系統 CH（1〜4、audio）を無効にする（複数可）\n"
           "    --enable-at CH:SEC      同じく有効にする\n"
+          "    --switch-at CH:SEC:FILE 受信開始から SEC 秒で系統 CH の素材を FILE の SDP に切り替える（複数可。\n"
+          "                            Leave の系統なら有効にする。3 つのオプションを合わせて 16 件まで）\n"
           "  その他\n"
           "    --config FILE           設定ファイル（\"キー = 値\" の行。キーはオプション名から -- を除いたもの）\n"
           "    --check-sdp             SDP を解釈・検証して結果を出し、受信せずに終了する（MTL 不要）\n"
@@ -207,6 +212,17 @@ static bool parse_sched(const char* v, struct sched_opt* s) {
   else if (!parse_int(chs, 1, MV_VIDEO_CH_MAX, &s->ch))
     return false;
   return parse_double(colon + 1, 0, 30 * 24 * 3600.0, &s->at);
+}
+
+/* "CH:SEC:FILE" */
+static bool parse_switch(const char* v, struct sched_opt* s) {
+  const char* c1 = v ? strchr(v, ':') : NULL;
+  const char* c2 = c1 ? strchr(c1 + 1, ':') : NULL;
+  char head[64];
+  if (!c2 || !c2[1] || (size_t)(c2 - v) >= sizeof(head)) return false;
+  memcpy(head, v, (size_t)(c2 - v));
+  head[c2 - v] = '\0';
+  return parse_sched(head, s) && copy_str(s->sdp, sizeof(s->sdp), c2 + 1);
 }
 
 static bool is_flag_key(const char* k) {
@@ -331,9 +347,15 @@ static int apply(struct opts* o, const char* key, const char* val, char* err, si
     c->mtl_log_level = lv;
   } else if (!strcmp(key, "disable-at") || !strcmp(key, "enable-at")) {
     if (o->n_sched >= MAX_SCHED) BAD("%s は %d 件まで", key, MAX_SCHED);
-    struct sched_opt s;
+    struct sched_opt s = {0};
     if (!parse_sched(val, &s)) BAD("%s は CH:SEC（CH は 1〜4 または audio）: %s", key, val ? val : "");
     s.enable = key[0] == 'e';
+    o->sched[o->n_sched++] = s;
+  } else if (!strcmp(key, "switch-at")) {
+    if (o->n_sched >= MAX_SCHED) BAD("%s は %d 件まで", key, MAX_SCHED);
+    struct sched_opt s = {0};
+    if (!parse_switch(val, &s))
+      BAD("switch-at は CH:SEC:FILE（CH は 1〜4 または audio）: %s", val ? val : "");
     o->sched[o->n_sched++] = s;
   } else if (!strcmp(key, "preflight")) {
     if (!parse_bool(val, &o->preflight)) BAD("preflight は on|off");
@@ -625,6 +647,15 @@ int main(int argc, char** argv) {
     n_conf++;
     if (!src[0].accepted) n_rej++;
   }
+  /* --switch-at の SDP も先に読む（切り替えの時間に、ファイルの読み込みと解釈を含めないため）。
+   * 受理できない SDP もそのまま予定に入れる（拒否されて、それまでの受信が続くことを試すため） */
+  static struct mv_rx_source sw[MAX_SCHED];
+  for (int i = 0; i < o.n_sched; i++) {
+    if (!o.sched[i].sdp[0]) continue;
+    printf("（予定: 受信開始から %.3f 秒で切り替える素材）\n", o.sched[i].at);
+    load_source(o.sched[i].sdp, o.sched[i].ch == MV_AUDIO_CH ? MV_MEDIA_AUDIO : MV_MEDIA_VIDEO,
+                o.sched[i].ch, o.strict_sdp, false, true, &sw[i]);
+  }
   if (!n_conf && o.check_sdp) {
     fprintf(stderr, "--check-sdp には SDP（--video1-sdp 等）が必要です\n");
     return EXIT_USAGE;
@@ -717,10 +748,14 @@ int main(int argc, char** argv) {
   /* 系統ごとにセッションを作る。失敗はその系統だけに留める */
   for (int i = 1; i <= N_SRC; i++) {
     const int k = i % N_SRC;
-    if (src[k].configured) mv_rx_set_source(rx, k, &src[k]);
+    if (src[k].configured) mv_rx_set_source(rx, k, &src[k], NULL, 0); /* 理由はログと状態 JSON に出る */
   }
-  for (int i = 0; i < o.n_sched; i++)
-    mv_rx_schedule(rx, o.sched[i].at, o.sched[i].ch, o.sched[i].enable);
+  for (int i = 0; i < o.n_sched; i++) {
+    if (o.sched[i].sdp[0])
+      mv_rx_schedule_source(rx, o.sched[i].at, o.sched[i].ch, &sw[i]);
+    else
+      mv_rx_schedule(rx, o.sched[i].at, o.sched[i].ch, o.sched[i].enable);
+  }
   const int ret = mv_rx_run(rx, &g_stop);
   const int result = mv_rx_result(rx);
   mv_rx_destroy(rx); /* summary と最後の状態 JSON もここで書かれる */
